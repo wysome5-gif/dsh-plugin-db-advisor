@@ -98,7 +98,7 @@ dsh plugin --profile web add "link:$(pwd)"
 | **MariaDB** | `mariadb.com` | 缓存官方 `llms.txt` 索引，本地匹配后直拉对应 `.md` 原文 |
 
 **内置护栏**：
-- **原生 `node:https` IPv4 优先直连**：默认绕过宿主进程的全局 `fetch` / `undici` 及 happy-eyeballs（`autoSelectFamily: false`），通过 `ipFamily`（默认 `"auto"`）优先绑定已校验的 IPv4 地址，避免无全局 IPv6 路由的 Linux 主机在 Akamai/CDN 文档站点上出现 `ETIMEDOUT` / `ENETUNREACH`；同时内置 `gzip` / `deflate` / `br` 解压与解压前后双层 2 MB 体积限制。
+- **原生 `node:https` 默认仅使用 IPv4**：默认绕过宿主进程的全局 `fetch` / `undici` 及 happy-eyeballs（`autoSelectFamily: false`），`ipFamily` 默认 `"ipv4"`（仅绑定已校验的 IPv4 地址，可选 `"auto"` 或 `"ipv6"`），彻底避免无全局 IPv6 路由的 Linux 主机在 Akamai/CDN 文档站点上出现 `ETIMEDOUT` / `ENETUNREACH`；同时内置 `gzip` / `deflate` / `br` 解压与解压前后双层 2 MB 体积限制。
 - **白名单与 SSRF 防护**：仅允许 `https:` 且域名严格命中 `allowedDomains`；拒绝内嵌账号密码、IP 字面量、`localhost`/`*.local`/`*.internal` 以及 DNS 解析出的私网/回环/链路本地/保留 IPv4 & IPv6 地址；请求时直接绑定已校验 IP（消除 DNS 重绑定 TOCTOU 风险），手动重定向逐跳复验（最多 5 跳）。
 - **体积与超时限制**：单次响应体上限 2 MB，透传调用方 `AbortSignal` 并受 `timeoutMs` 控制；返回结果截断至 5,600 字符以内，始终附带原始官方 URL。
 - **两级本地磁盘缓存**：目录索引缓存 7 天（`indexTtlHours: 168`），单页正文缓存 48 小时（`pageTtlHours: 48`），默认目录 `~/.cache/dsh-plugin-db-advisor`。
@@ -121,8 +121,8 @@ dsh plugin --profile web add "link:$(pwd)"
     cacheDir: "~/.cache/dsh-plugin-db-advisor"
     indexTtlHours: 168
     pageTtlHours: 48
-    # 网络协议族策略："auto"（IPv4 优先、禁用 happy-eyeballs）| "ipv4" | "ipv6"
-    ipFamily: "auto"
+    # 网络协议族策略："ipv4"（默认，仅 IPv4）| "auto"（IPv4 优先并回退 IPv6）| "ipv6"
+    ipFamily: "ipv4"
     allowedDomains:
       - docs.oracle.com
       - dev.mysql.com
@@ -134,7 +134,7 @@ dsh plugin --profile web add "link:$(pwd)"
 
 ### Linux 无全局 IPv6 路由环境排查
 
-- 本插件（`v0.1.1+`）默认使用原生 `node:https` 且 `autoSelectFamily: false`、IPv4 优先绑定已校验 IP，可开箱避开无 IPv6 路由导致的 `docs.oracle.com` / `dev.mysql.com` / `mariadb.com` 超时问题；如需彻底禁止 IPv6 回退，可将 `ipFamily` 设为 `"ipv4"`。
+- 本插件（`v0.1.2+`）默认使用原生 `node:https`、`autoSelectFamily: false` 且 `ipFamily: "ipv4"`（仅绑定已校验的 IPv4 地址），开箱避开无 IPv6 路由导致的 `docs.oracle.com` / `dev.mysql.com` / `mariadb.com` 超时问题；如运行在纯 IPv6 环境，可将 `ipFamily` 改为 `"auto"` 或 `"ipv6"`。
 - 如果 `dsh` 自带的 `web_fetch` 也在该 Linux 主机上出现同样超时，可在启动 `dsh` 时附加以下环境变量：
 
 ```bash

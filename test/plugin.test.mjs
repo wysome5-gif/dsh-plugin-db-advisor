@@ -78,7 +78,8 @@ test('resolveConfig provides defaults and validates invalid fields', () => {
   assert.equal(cfg.timeoutMs, 12000);
   assert.equal(cfg.indexTtlHours, 168);
   assert.equal(cfg.pageTtlHours, 48);
-  assert.equal(cfg.ipFamily, 'auto');
+  assert.equal(cfg.ipFamily, 'ipv4');
+  assert.equal(resolveConfig({ ipFamily: 'auto' }).ipFamily, 'auto');
   assert.equal(resolveConfig({ ipFamily: 'ipv4' }).ipFamily, 'ipv4');
   assert.equal(resolveConfig({ ipFamily: 'ipv6' }).ipFamily, 'ipv6');
   assert.throws(() => resolveConfig({ ipFamily: 'dual' }));

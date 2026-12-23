@@ -112,7 +112,7 @@ export function resolveCacheDir(cacheDir: string): string {
 }
 
 function normalizeIpFamily(value: unknown): IpFamily {
-  if (value === undefined) return 'auto';
+  if (value === undefined) return 'ipv4';
   if (typeof value !== 'string' || !IP_FAMILIES.includes(value as IpFamily)) {
     throw new Error(`db-advisor: ipFamily must be one of ${IP_FAMILIES.join(' | ')}`);
   }
