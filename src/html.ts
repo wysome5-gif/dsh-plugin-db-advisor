@@ -1,0 +1,684 @@
+import type { DbEngine } from './config.js';
+
+export interface HtmlTextNode {
+  kind: 'text';
+  value: string;
+}
+
+export interface HtmlElementNode {
+  kind: 'element';
+  tag: string;
+  attrs: Record<string, string>;
+  children: HtmlNode[];
+}
+
+export type HtmlNode = HtmlTextNode | HtmlElementNode;
+
+export interface ExtractedLink {
+  href: string;
+  title: string;
+}
+
+const NAMED_ENTITIES: Readonly<Record<string, string>> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ndash: '\u2013',
+  mdash: '\u2014',
+  hellip: '\u2026',
+  copy: '\u00a9',
+  reg: '\u00ae',
+  trade: '\u2122',
+  laquo: '\u00ab',
+  raquo: '\u00bb',
+  times: '\u00d7',
+  divide: '\u00f7',
+  minus: '\u2212',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201c',
+  rdquo: '\u201d',
+  bull: '\u2022',
+  middot: '\u00b7',
+  sect: '\u00a7',
+  para: '\u00b6',
+};
+
+const VOID_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+]);
+
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript', 'template', 'title', 'textarea']);
+
+const NOISE_TAGS = new Set([
+  'script',
+  'style',
+  'noscript',
+  'template',
+  'iframe',
+  'object',
+  'embed',
+  'svg',
+  'nav',
+  'header',
+  'footer',
+  'aside',
+]);
+
+const NOISE_IDS = new Set(['docversions', 'pgsidewrap', 'docnav']);
+
+const NOISE_CLASSES = new Set([
+  'navheader',
+  'navfooter',
+  'doc-versions',
+  'sidebar',
+  'breadcrumb',
+  'breadcrumbs',
+  'toc',
+  'page-toc',
+  'site-header',
+  'site-footer',
+]);
+
+const CONTAINER_SELECTORS: Readonly<Record<DbEngine, readonly string[]>> = {
+  postgres: ['#docContent', 'main', 'article', 'body'],
+  oracle: ['article', '#content', '.body', 'main', 'body'],
+  mysql: ['#docs-body', '.section', '.chapter', 'main', 'body'],
+  mariadb: ['article', 'main', '.content', 'body'],
+};
+
+const BLOCK_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'dd',
+  'details',
+  'dialog',
+  'div',
+  'dl',
+  'dt',
+  'fieldset',
+  'figcaption',
+  'figure',
+  'footer',
+  'form',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'li',
+  'main',
+  'nav',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'table',
+  'ul',
+]);
+
+export function decodeHtmlEntities(input: string): string {
+  if (!input.includes('&')) return input;
+  return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/g, (match, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const cp = Number.parseInt(entity.slice(2), 16);
+      if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    if (entity.startsWith('#')) {
+      const cp = Number.parseInt(entity.slice(1), 10);
+      if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    const named = NAMED_ENTITIES[entity.toLowerCase()];
+    return named !== undefined ? named : match;
+  });
+}
+
+function isWhitespaceChar(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 95 ||
+    code === 58
+  );
+}
+
+function parseAttributes(
+  input: string,
+  startIdx: number,
+): { attrs: Record<string, string>; nextIdx: number; selfClosing: boolean } {
+  const attrs: Record<string, string> = {};
+  let i = startIdx;
+  const len = input.length;
+  let selfClosing = false;
+
+  while (i < len) {
+    while (i < len && isWhitespaceChar(input.charCodeAt(i))) i += 1;
+    if (i >= len) break;
+
+    const ch = input[i];
+    if (ch === '>') {
+      i += 1;
+      break;
+    }
+    if (ch === '/' && input[i + 1] === '>') {
+      selfClosing = true;
+      i += 2;
+      break;
+    }
+    if (ch === '/') {
+      i += 1;
+      continue;
+    }
+
+    const nameStart = i;
+    while (i < len) {
+      const c = input.charCodeAt(i);
+      if (isWhitespaceChar(c) || c === 61 || c === 62 || c === 47) break;
+      i += 1;
+    }
+    const name = input.slice(nameStart, i).toLowerCase();
+    if (!name) {
+      i += 1;
+      continue;
+    }
+
+    while (i < len && isWhitespaceChar(input.charCodeAt(i))) i += 1;
+    let value = '';
+    if (i < len && input[i] === '=') {
+      i += 1;
+      while (i < len && isWhitespaceChar(input.charCodeAt(i))) i += 1;
+      if (i < len) {
+        const quote = input[i];
+        if (quote === '"' || quote === "'") {
+          i += 1;
+          const valStart = i;
+          const closePos = input.indexOf(quote, i);
+          if (closePos === -1) {
+            value = input.slice(valStart);
+            i = len;
+          } else {
+            value = input.slice(valStart, closePos);
+            i = closePos + 1;
+          }
+        } else {
+          const valStart = i;
+          while (i < len) {
+            const c = input.charCodeAt(i);
+            if (isWhitespaceChar(c) || c === 62) break;
+            i += 1;
+          }
+          value = input.slice(valStart, i);
+        }
+      }
+    }
+    attrs[name] = decodeHtmlEntities(value);
+  }
+
+  return { attrs, nextIdx: i, selfClosing };
+}
+
+export function parseHtml(html: string): HtmlElementNode {
+  const root: HtmlElementNode = { kind: 'element', tag: '#document', attrs: {}, children: [] };
+  const stack: HtmlElementNode[] = [root];
+  const len = html.length;
+  let i = 0;
+
+  const pushText = (raw: string) => {
+    if (!raw) return;
+    const parent = stack[stack.length - 1]!;
+    parent.children.push({ kind: 'text', value: decodeHtmlEntities(raw) });
+  };
+
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      pushText(html.slice(i));
+      break;
+    }
+    if (lt > i) {
+      pushText(html.slice(i, lt));
+    }
+
+    // Comment
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      i = end === -1 ? len : end + 3;
+      continue;
+    }
+
+    // Declaration or processing instruction
+    if (html[lt + 1] === '!' || html[lt + 1] === '?') {
+      const end = html.indexOf('>', lt + 2);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+
+    // Closing tag
+    if (html[lt + 1] === '/') {
+      let j = lt + 2;
+      while (j < len && isWhitespaceChar(html.charCodeAt(j))) j += 1;
+      const nameStart = j;
+      while (j < len && isTagNameChar(html.charCodeAt(j))) j += 1;
+      const tag = html.slice(nameStart, j).toLowerCase();
+      const gt = html.indexOf('>', j);
+      i = gt === -1 ? len : gt + 1;
+
+      if (tag) {
+        // Pop back to matching open tag if present on stack (keep #document)
+        for (let k = stack.length - 1; k >= 1; k -= 1) {
+          if (stack[k]!.tag === tag) {
+            stack.length = k;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Opening tag
+    let j = lt + 1;
+    if (j >= len || !isTagNameChar(html.charCodeAt(j))) {
+      pushText('<');
+      i = lt + 1;
+      continue;
+    }
+    const nameStart = j;
+    while (j < len && isTagNameChar(html.charCodeAt(j))) j += 1;
+    const tag = html.slice(nameStart, j).toLowerCase();
+
+    const { attrs, nextIdx, selfClosing } = parseAttributes(html, j);
+    i = nextIdx;
+
+    const node: HtmlElementNode = { kind: 'element', tag, attrs, children: [] };
+    stack[stack.length - 1]!.children.push(node);
+
+    if (VOID_TAGS.has(tag) || selfClosing) {
+      continue;
+    }
+
+    if (RAW_TEXT_TAGS.has(tag)) {
+      const closeRe = new RegExp(`</\\s*${tag}\\s*>`, 'i');
+      const rest = html.slice(i);
+      const m = closeRe.exec(rest);
+      if (m) {
+        if (m.index > 0) {
+          node.children.push({ kind: 'text', value: rest.slice(0, m.index) });
+        }
+        i += m.index + m[0].length;
+      } else {
+        if (rest) node.children.push({ kind: 'text', value: rest });
+        i = len;
+      }
+      continue;
+    }
+
+    stack.push(node);
+  }
+
+  return root;
+}
+
+function getClasses(node: HtmlElementNode): string[] {
+  const cls = node.attrs.class;
+  if (!cls) return [];
+  return cls
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function isNoiseNode(node: HtmlElementNode): boolean {
+  if (NOISE_TAGS.has(node.tag)) return true;
+  if (Object.hasOwn(node.attrs, 'hidden')) return true;
+  if ((node.attrs['aria-hidden'] ?? '').toLowerCase() === 'true') return true;
+  const id = (node.attrs.id ?? '').toLowerCase();
+  if (id && NOISE_IDS.has(id)) return true;
+  const classes = getClasses(node);
+  for (const c of classes) {
+    if (NOISE_CLASSES.has(c)) return true;
+  }
+  const style = (node.attrs.style ?? '').toLowerCase();
+  if (/display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)/.test(style)) {
+    return true;
+  }
+  return false;
+}
+
+function stripNoise(node: HtmlElementNode): void {
+  const kept: HtmlNode[] = [];
+  for (const child of node.children) {
+    if (child.kind === 'element') {
+      if (isNoiseNode(child)) continue;
+      stripNoise(child);
+    }
+    kept.push(child);
+  }
+  node.children = kept;
+}
+
+function matchesSelector(node: HtmlElementNode, selector: string): boolean {
+  if (selector.startsWith('#')) {
+    return (node.attrs.id ?? '').toLowerCase() === selector.slice(1).toLowerCase();
+  }
+  if (selector.startsWith('.')) {
+    const target = selector.slice(1).toLowerCase();
+    return getClasses(node).includes(target);
+  }
+  return node.tag === selector.toLowerCase();
+}
+
+function findFirstMatch(node: HtmlElementNode, selector: string): HtmlElementNode | undefined {
+  for (const child of node.children) {
+    if (child.kind !== 'element') continue;
+    if (matchesSelector(child, selector)) return child;
+    const nested = findFirstMatch(child, selector);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function getRawText(node: HtmlNode): string {
+  if (node.kind === 'text') return node.value;
+  return node.children.map(getRawText).join('');
+}
+
+function getNormalizedText(node: HtmlNode): string {
+  return getRawText(node).replace(/\s+/g, ' ').trim();
+}
+
+function renderInlineChildren(node: HtmlElementNode, listDepth: number): string {
+  return node.children.map((c) => renderNode(c, listDepth, true)).join('');
+}
+
+function renderChildren(node: HtmlElementNode, listDepth: number, inline: boolean): string {
+  if (inline) {
+    return renderInlineChildren(node, listDepth);
+  }
+  const parts: string[] = [];
+  for (const child of node.children) {
+    parts.push(renderNode(child, listDepth, false));
+  }
+  return parts.join('');
+}
+
+function renderTable(table: HtmlElementNode): string {
+  const rows: HtmlElementNode[] = [];
+  const collectRows = (n: HtmlElementNode) => {
+    for (const child of n.children) {
+      if (child.kind !== 'element') continue;
+      if (child.tag === 'tr') {
+        rows.push(child);
+      } else if (child.tag === 'thead' || child.tag === 'tbody' || child.tag === 'tfoot') {
+        collectRows(child);
+      }
+    }
+  };
+  collectRows(table);
+  if (rows.length === 0) return '';
+
+  const matrix: string[][] = [];
+  let maxCols = 0;
+  for (const row of rows) {
+    const cells: string[] = [];
+    for (const child of row.children) {
+      if (child.kind !== 'element') continue;
+      if (child.tag === 'th' || child.tag === 'td') {
+        const text = renderInlineChildren(child, 0)
+          .replace(/\r?\n+/g, '<br>')
+          .replace(/\s+/g, ' ')
+          .replace(/\|/g, '\\|')
+          .trim();
+        cells.push(text);
+      }
+    }
+    if (cells.length > 0) {
+      if (cells.length > maxCols) maxCols = cells.length;
+      matrix.push(cells);
+    }
+  }
+  if (matrix.length === 0 || maxCols === 0) return '';
+
+  const normalizeRow = (cells: string[]): string => {
+    const padded = [...cells];
+    while (padded.length < maxCols) padded.push('');
+    return `| ${padded.join(' | ')} |`;
+  };
+
+  const lines: string[] = [];
+  lines.push(normalizeRow(matrix[0]!));
+  lines.push(`| ${Array<string>(maxCols).fill('---').join(' | ')} |`);
+  for (let r = 1; r < matrix.length; r += 1) {
+    lines.push(normalizeRow(matrix[r]!));
+  }
+  return `\n\n${lines.join('\n')}\n\n`;
+}
+
+function renderList(list: HtmlElementNode, ordered: boolean, depth: number): string {
+  const indent = '  '.repeat(depth);
+  const items: string[] = [];
+  let index = 1;
+  for (const child of list.children) {
+    if (child.kind !== 'element' || child.tag !== 'li') continue;
+    const prefix = ordered ? `${index}. ` : '- ';
+    index += 1;
+
+    const inlineParts: string[] = [];
+    const nestedLists: string[] = [];
+    for (const liChild of child.children) {
+      if (liChild.kind === 'element' && (liChild.tag === 'ul' || liChild.tag === 'ol')) {
+        nestedLists.push(renderList(liChild, liChild.tag === 'ol', depth + 1).trimEnd());
+      } else {
+        inlineParts.push(renderNode(liChild, depth + 1, true));
+      }
+    }
+
+    const content = inlineParts
+      .join('')
+      .replace(/[ \t]*\n[ \t]*/g, '\n')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    let line = `${indent}${prefix}${content}`;
+    if (nestedLists.length > 0) {
+      line += `\n${nestedLists.map((s) => s.replace(/^\n+/, '')).join('\n')}`;
+    }
+    items.push(line);
+  }
+  if (items.length === 0) return '';
+  return depth === 0 ? `\n\n${items.join('\n')}\n\n` : `\n${items.join('\n')}`;
+}
+
+function renderNode(node: HtmlNode, listDepth: number, inInline: boolean): string {
+  if (node.kind === 'text') {
+    // Preserve spaces across inline tags while collapsing newlines/tabs in normal HTML flow.
+    return node.value.replace(/[\t\r\n]+/g, ' ').replace(/ {2,}/g, ' ');
+  }
+
+  const tag = node.tag;
+  if (isNoiseNode(node)) return '';
+
+  // Headings
+  if (/^h[1-6]$/.test(tag)) {
+    const level = Number(tag[1]);
+    const text = renderInlineChildren(node, listDepth).replace(/\s+/g, ' ').trim();
+    return text ? `\n\n${'#'.repeat(level)} ${text}\n\n` : '';
+  }
+
+  // Preformatted / fenced code block
+  if (tag === 'pre') {
+    let lang = '';
+    const codeChild = node.children.find(
+      (c): c is HtmlElementNode => c.kind === 'element' && c.tag === 'code',
+    );
+    if (codeChild?.attrs.class) {
+      const m = codeChild.attrs.class.match(/(?:language|lang)-([a-z0-9_+-]+)/i);
+      if (m?.[1]) lang = m[1].toLowerCase();
+    }
+    const raw = getRawText(codeChild ?? node).replace(/^\n+|\n+$/g, '');
+    const fence = raw.includes('```') ? '````' : '```';
+    return `\n\n${fence}${lang}\n${raw}\n${fence}\n\n`;
+  }
+
+  // Inline code
+  if (tag === 'code' || tag === 'kbd' || tag === 'samp' || tag === 'tt') {
+    const text = getRawText(node).replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    return text.includes('`') ? `\`\` ${text} \`\`` : `\`${text}\``;
+  }
+
+  // Emphasis / Strong
+  if (tag === 'strong' || tag === 'b') {
+    const text = renderInlineChildren(node, listDepth).trim();
+    return text ? `**${text}**` : '';
+  }
+  if (tag === 'em' || tag === 'i') {
+    const text = renderInlineChildren(node, listDepth).trim();
+    return text ? `*${text}*` : '';
+  }
+
+  // Links
+  if (tag === 'a') {
+    const text = renderInlineChildren(node, listDepth).replace(/\s+/g, ' ').trim();
+    const href = (node.attrs.href ?? '').trim();
+    if (!text) return '';
+    if (
+      !href ||
+      href.startsWith('#') ||
+      href.toLowerCase().startsWith('javascript:') ||
+      href.toLowerCase().startsWith('mailto:')
+    ) {
+      return text;
+    }
+    return `[${text}](${href})`;
+  }
+
+  if (tag === 'br') return inInline ? '\n' : '\n';
+  if (tag === 'hr') return '\n\n---\n\n';
+  if (tag === 'img') {
+    const alt = (node.attrs.alt ?? '').trim();
+    return alt ? `[${alt}]` : '';
+  }
+
+  if (tag === 'ul') return renderList(node, false, listDepth);
+  if (tag === 'ol') return renderList(node, true, listDepth);
+  if (tag === 'table') return renderTable(node);
+
+  if (tag === 'blockquote') {
+    const inner = renderChildren(node, listDepth, false).trim();
+    if (!inner) return '';
+    const quoted = inner
+      .split('\n')
+      .map((line) => (line.trim() ? `> ${line}` : '>'))
+      .join('\n');
+    return `\n\n${quoted}\n\n`;
+  }
+
+  if (tag === 'dt') {
+    const text = renderInlineChildren(node, listDepth).replace(/\s+/g, ' ').trim();
+    return text ? `\n\n**${text}**\n` : '';
+  }
+  if (tag === 'dd') {
+    const inner = renderChildren(node, listDepth, false).trim();
+    return inner ? `${inner}\n\n` : '';
+  }
+
+  const inner = renderChildren(node, listDepth, inInline);
+  if (BLOCK_TAGS.has(tag)) {
+    const trimmed = inner.trim();
+    return trimmed ? `\n\n${trimmed}\n\n` : '';
+  }
+  return inner;
+}
+
+function cleanupMarkdown(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+(?=[#*>])/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/\n\n[ \t]+/g, '\n\n')
+    .trim();
+}
+
+export function renderHtmlToMarkdown(html: string, engine: DbEngine): string {
+  const doc = parseHtml(html);
+  stripNoise(doc);
+
+  let container: HtmlElementNode | undefined;
+  const selectors = CONTAINER_SELECTORS[engine];
+  for (const selector of selectors) {
+    const hit = findFirstMatch(doc, selector);
+    if (hit) {
+      container = hit;
+      break;
+    }
+  }
+
+  const target = container ?? doc;
+  const rendered = renderChildren(target, 0, false);
+  return cleanupMarkdown(rendered);
+}
+
+export function extractHtmlLinks(html: string): ExtractedLink[] {
+  const doc = parseHtml(html);
+  const links: ExtractedLink[] = [];
+  const walk = (node: HtmlElementNode) => {
+    for (const child of node.children) {
+      if (child.kind !== 'element') continue;
+      if (child.tag === 'script' || child.tag === 'style' || child.tag === 'noscript') continue;
+      if (child.tag === 'a') {
+        const href = (child.attrs.href ?? '').trim();
+        const title = getNormalizedText(child);
+        if (href && title) {
+          links.push({ href, title });
+        }
+        continue;
+      }
+      walk(child);
+    }
+  };
+  walk(doc);
+  return links;
+}

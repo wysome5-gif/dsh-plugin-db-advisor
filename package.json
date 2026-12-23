@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-db-advisor",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "DeepSeek Harness 数据库排障增强插件（Oracle 单机+RAC / MySQL / MariaDB / PostgreSQL），内置零付费 API 官方文档查证工具与 11 个隔离 Skills",
   "type": "module",
   "license": "MIT",
@@ -59,13 +59,8 @@
       "dsh": ">=0.1.1"
     }
   },
-  "dependencies": {
-    "cheerio": "^1.0.0",
-    "turndown": "^7.2.0"
-  },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "@types/turndown": "^5.0.5",
     "typescript": "^5.7.0"
   }
 }

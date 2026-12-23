@@ -17,6 +17,11 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import zlib from 'node:zlib';
 import {
+  decodeHtmlEntities,
+  extractHtmlLinks,
+  renderHtmlToMarkdown,
+} from '../lib/html.js';
+import {
   MAX_OUTPUT_CHARS,
   MAX_RESPONSE_BYTES,
   validateOfficialUrl,
@@ -591,6 +596,61 @@ test('native node:https transport pins validated IPs, disables autoSelectFamily,
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('zero-dependency html parser converts headings, code blocks, tables, lists, entities, links, and strips noise', () => {
+  assert.equal(decodeHtmlEntities('A &amp; B &lt; C &#65; &#x42; &mdash; ok'), 'A & B < C A B — ok');
+
+  const sample = `
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <style>.hidden { display: none; }</style>
+        <script>if (a < b && c > d) { console.log("ignore"); }</script>
+      </head>
+      <body>
+        <nav><a href="/nav">Nav Link</a></nav>
+        <div id="docVersions">Version 15 | 16</div>
+        <div id="docContent">
+          <h1>Explicit Locking &amp; <code>pg_wal</code></h1>
+          <div class="sidebar">Drop sidebar</div>
+          <p style="display:none">Hidden text</p>
+          <p>Use <strong>DBMS_REPAIR.ONLINE_INDEX_CLEAN</strong> with <em>care</em>.</p>
+          <pre><code class="language-sql">SELECT * FROM pg_stat_activity WHERE state &lt;&gt; 'idle';</code></pre>
+          <ul>
+            <li>First item
+              <ul><li>Nested item</li></ul>
+            </li>
+            <li>Second item</li>
+          </ul>
+          <table>
+            <thead><tr><th>Mode</th><th>Conflict</th></tr></thead>
+            <tbody><tr><td>AccessExclusiveLock</td><td>All | modes</td></tr></tbody>
+          </table>
+          <p>Unbalanced <b>bold text</p>
+          <a href="/docs/16/sql-reindex.html">REINDEX Doc</a>
+        </div>
+        <footer>Footer noise</footer>
+      </body>
+    </html>
+  `;
+
+  const md = renderHtmlToMarkdown(sample, 'postgres');
+  assert.match(md, /^# Explicit Locking & `pg_wal`/m);
+  assert.match(md, /\*\*DBMS_REPAIR\.ONLINE_INDEX_CLEAN\*\*/);
+  assert.match(md, /```sql\nSELECT \* FROM pg_stat_activity WHERE state <> 'idle';\n```/);
+  assert.match(md, /- First item/);
+  assert.match(md, / {2}- Nested item/);
+  assert.match(md, /\| Mode \| Conflict \|/);
+  assert.match(md, /\| AccessExclusiveLock \| All \\\| modes \|/);
+  assert.match(md, /\[REINDEX Doc\]\(\/docs\/16\/sql-reindex\.html\)/);
+  assert.doesNotMatch(md, /Drop sidebar|Version 15|Hidden text|Footer noise|console\.log|Nav Link/);
+
+  const links = extractHtmlLinks(sample);
+  assert.deepEqual(links, [
+    { href: '/nav', title: 'Nav Link' },
+    { href: '/docs/16/sql-reindex.html', title: 'REINDEX Doc' },
+  ]);
 });
 
 test('apply registers compliant db_official_doc_lookup tool contract', async () => {

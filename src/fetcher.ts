@@ -8,8 +8,6 @@ import net from 'node:net';
 import path from 'node:path';
 import type { Readable, Transform } from 'node:stream';
 import zlib from 'node:zlib';
-import * as cheerio from 'cheerio';
-import TurndownService from 'turndown';
 import {
   resolveCacheDir,
   type Config,
@@ -17,6 +15,7 @@ import {
   type IpFamily,
   type OracleBook,
 } from './config.js';
+import { extractHtmlLinks, renderHtmlToMarkdown } from './html.js';
 
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_REDIRECTS = 5;
@@ -73,39 +72,6 @@ interface MariaDbDocEntry {
   url: string;
   description: string;
 }
-
-const turndown = new TurndownService({
-  headingStyle: 'atx',
-  codeBlockStyle: 'fenced',
-  bulletListMarker: '-',
-});
-
-const STRIP_SELECTORS = [
-  'script',
-  'style',
-  'noscript',
-  'iframe',
-  'object',
-  'embed',
-  'svg',
-  'nav',
-  'header',
-  'footer',
-  'aside',
-  '.navheader',
-  '.navfooter',
-  '#docVersions',
-  '.doc-versions',
-  '.sidebar',
-  '.breadcrumb',
-  '.breadcrumbs',
-  '.toc',
-  '.page-toc',
-  '#pgSideWrap',
-  '#docNav',
-  '.site-header',
-  '.site-footer',
-].join(', ');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'how', 'why',
@@ -478,7 +444,7 @@ function httpsRequestOnce(
       signal,
       lookup: pinnedLookup as https.RequestOptions['lookup'],
       headers: {
-        'User-Agent': 'dsh-plugin-db-advisor/0.1.2 (+https://docs.oracle.com)',
+        'User-Agent': 'dsh-plugin-db-advisor/0.1.3 (+https://docs.oracle.com)',
         Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
         'Accept-Encoding': 'gzip, deflate, br',
       },
@@ -683,7 +649,7 @@ async function fetchOfficialText(
         redirect: 'manual',
         signal,
         headers: {
-          'User-Agent': 'dsh-plugin-db-advisor/0.1.2 (+https://docs.oracle.com)',
+          'User-Agent': 'dsh-plugin-db-advisor/0.1.3 (+https://docs.oracle.com)',
           Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
         },
       });
@@ -806,32 +772,7 @@ function cleanWhitespace(text: string): string {
 }
 
 function htmlToMarkdown(html: string, engine: DbEngine): string {
-  const $ = cheerio.load(html);
-  $(STRIP_SELECTORS).remove();
-
-  let container: cheerio.Cheerio<any>;
-  switch (engine) {
-    case 'postgres':
-      container = $('#docContent').first();
-      if (container.length === 0) container = $('main, article, body').first();
-      break;
-    case 'oracle':
-      container = $('article, #content, .body, main').first();
-      if (container.length === 0) container = $('body').first();
-      break;
-    case 'mysql':
-      container = $('#docs-body, .section, .chapter, main').first();
-      if (container.length === 0) container = $('body').first();
-      break;
-    case 'mariadb':
-      container = $('article, main, .content').first();
-      if (container.length === 0) container = $('body').first();
-      break;
-  }
-
-  const fragmentHtml = container.html() ?? $.html();
-  // Preserve underscores verbatim in database identifiers (e.g., DBMS_REPAIR, pg_wal, performance_schema).
-  return cleanWhitespace(turndown.turndown(fragmentHtml).replace(/\\_/g, '_'));
+  return cleanWhitespace(renderHtmlToMarkdown(html, engine));
 }
 
 function formatContentToMarkdown(result: FetchResult, engine: DbEngine): string {
@@ -974,13 +915,15 @@ function parseRangeFromLinkText(prefix: string, text: string): { start: number; 
 }
 
 function extractLinks(html: string, baseUrl: string, allowedDomains: readonly string[]): LinkEntry[] {
-  const $ = cheerio.load(html);
   const entries: LinkEntry[] = [];
   const seen = new Set<string>();
-  $('a[href]').each((_idx, el) => {
-    const href = $(el).attr('href');
-    if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:')) {
-      return;
+  for (const { href, title } of extractHtmlLinks(html)) {
+    if (
+      href.startsWith('#') ||
+      href.toLowerCase().startsWith('javascript:') ||
+      href.toLowerCase().startsWith('mailto:')
+    ) {
+      continue;
     }
     let resolved: URL;
     try {
@@ -988,14 +931,12 @@ function extractLinks(html: string, baseUrl: string, allowedDomains: readonly st
       resolved.hash = '';
       validateOfficialUrl(resolved.href, allowedDomains);
     } catch {
-      return;
+      continue;
     }
-    if (seen.has(resolved.href)) return;
-    const title = $(el).text().replace(/\s+/g, ' ').trim();
-    if (!title) return;
+    if (seen.has(resolved.href)) continue;
     seen.add(resolved.href);
     entries.push({ url: resolved.href, title });
-  });
+  }
   return entries;
 }
 

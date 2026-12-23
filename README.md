@@ -98,6 +98,7 @@ dsh plugin --profile web add "link:$(pwd)"
 | **MariaDB** | `mariadb.com` | 缓存官方 `llms.txt` 索引，本地匹配后直拉对应 `.md` 原文 |
 
 **内置护栏**：
+- **零第三方运行时依赖**：内置轻量级纯 TypeScript HTML→Markdown 解析器（`src/html.ts`）与原生 `node:https` 抓取层，不依赖 `cheerio` / `turndown` / `undici`，安装极快且免疫 DSH ESM/CJS 热重载冲突。
 - **原生 `node:https` 默认仅使用 IPv4**：默认绕过宿主进程的全局 `fetch` / `undici` 及 happy-eyeballs（`autoSelectFamily: false`），`ipFamily` 默认 `"ipv4"`（仅绑定已校验的 IPv4 地址，可选 `"auto"` 或 `"ipv6"`），彻底避免无全局 IPv6 路由的 Linux 主机在 Akamai/CDN 文档站点上出现 `ETIMEDOUT` / `ENETUNREACH`；同时内置 `gzip` / `deflate` / `br` 解压与解压前后双层 2 MB 体积限制。
 - **白名单与 SSRF 防护**：仅允许 `https:` 且域名严格命中 `allowedDomains`；拒绝内嵌账号密码、IP 字面量、`localhost`/`*.local`/`*.internal` 以及 DNS 解析出的私网/回环/链路本地/保留 IPv4 & IPv6 地址；请求时直接绑定已校验 IP（消除 DNS 重绑定 TOCTOU 风险），手动重定向逐跳复验（最多 5 跳）。
 - **体积与超时限制**：单次响应体上限 2 MB，透传调用方 `AbortSignal` 并受 `timeoutMs` 控制；返回结果截断至 5,600 字符以内，始终附带原始官方 URL。
@@ -134,7 +135,7 @@ dsh plugin --profile web add "link:$(pwd)"
 
 ### Linux 无全局 IPv6 路由环境排查
 
-- 本插件（`v0.1.2+`）默认使用原生 `node:https`、`autoSelectFamily: false` 且 `ipFamily: "ipv4"`（仅绑定已校验的 IPv4 地址），开箱避开无 IPv6 路由导致的 `docs.oracle.com` / `dev.mysql.com` / `mariadb.com` 超时问题；如运行在纯 IPv6 环境，可将 `ipFamily` 改为 `"auto"` 或 `"ipv6"`。
+- 本插件（`v0.1.3+`）零第三方运行时依赖，默认使用原生 `node:https`、`autoSelectFamily: false` 且 `ipFamily: "ipv4"`（仅绑定已校验的 IPv4 地址），开箱避开无 IPv6 路由导致的 `docs.oracle.com` / `dev.mysql.com` / `mariadb.com` 超时问题；如运行在纯 IPv6 环境，可将 `ipFamily` 改为 `"auto"` 或 `"ipv6"`。
 - 如果 `dsh` 自带的 `web_fetch` 也在该 Linux 主机上出现同样超时，可在启动 `dsh` 时附加以下环境变量：
 
 ```bash
@@ -168,6 +169,7 @@ dsh-plugin-db-advisor/
 ├── src/
 │   ├── dsh-ambient.d.ts    # DeepSeek Harness 运行时最小环境类型声明
 │   ├── config.ts           # 配置默认值与参数校验
+│   ├── html.ts             # 零依赖 HTML 解析、噪声剔除与 Markdown 转换
 │   ├── fetcher.ts          # 零付费 API 抓取、SSRF 防护、切片与两级缓存
 │   └── index.ts            # Cordis 插件入口：注册 db_official_doc_lookup 工具
 ├── lib/                    # 预编译产物（供 github: 直接安装使用）
