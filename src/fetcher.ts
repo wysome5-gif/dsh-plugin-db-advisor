@@ -1,14 +1,20 @@
 import { createHash, randomBytes } from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
+import type { ClientRequest, IncomingMessage } from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import type { Readable, Transform } from 'node:stream';
+import zlib from 'node:zlib';
 import * as cheerio from 'cheerio';
 import TurndownService from 'turndown';
 import {
   resolveCacheDir,
   type Config,
   type DbEngine,
+  type IpFamily,
   type OracleBook,
 } from './config.js';
 
@@ -31,8 +37,14 @@ export interface DnsAddress {
   family: number;
 }
 
+export type HttpsRequestFn = (
+  options: https.RequestOptions,
+  callback: (res: IncomingMessage) => void,
+) => ClientRequest;
+
 export interface FetcherDeps {
   fetchImpl?: typeof fetch;
+  httpsRequestImpl?: HttpsRequestFn;
   dnsLookup?: (hostname: string) => Promise<DnsAddress[]>;
   now?: () => number;
 }
@@ -248,7 +260,7 @@ export function validateOfficialUrl(rawUrl: string, allowedDomains: readonly str
 async function assertHostnameNotPrivate(
   hostname: string,
   deps: FetcherDeps,
-): Promise<void> {
+): Promise<DnsAddress[]> {
   const resolver =
     deps.dnsLookup ??
     (async (host: string): Promise<DnsAddress[]> => {
@@ -264,6 +276,273 @@ async function assertHostnameNotPrivate(
       throw new Error(`Blocked SSRF target IP ${entry.address} resolved from "${hostname}"`);
     }
   }
+  return addresses;
+}
+
+const RETRYABLE_CONNECT_CODES = new Set([
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'EPIPE',
+  'EAI_AGAIN',
+]);
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const record = err as { code?: unknown; cause?: unknown };
+  if (typeof record.code === 'string') return record.code;
+  if (record.cause && typeof record.cause === 'object') {
+    const causeCode = (record.cause as { code?: unknown }).code;
+    if (typeof causeCode === 'string') return causeCode;
+  }
+  return undefined;
+}
+
+export function selectConnectAddresses(
+  addresses: readonly DnsAddress[],
+  ipFamily: IpFamily,
+): DnsAddress[] {
+  const ipv4 = addresses.filter((a) => a.family === 4);
+  const ipv6 = addresses.filter((a) => a.family === 6);
+
+  if (ipFamily === 'ipv4') {
+    if (ipv4.length === 0) {
+      throw new Error('No IPv4 addresses available (ipFamily="ipv4")');
+    }
+    return ipv4.slice(0, 3);
+  }
+  if (ipFamily === 'ipv6') {
+    if (ipv6.length === 0) {
+      throw new Error('No IPv6 addresses available (ipFamily="ipv6")');
+    }
+    return ipv6.slice(0, 3);
+  }
+  // auto: strictly prefer validated IPv4 first (up to 2 IPv4 + 1 IPv6 fallback, capped at 3)
+  if (ipv4.length === 0) {
+    return ipv6.slice(0, 3);
+  }
+  return [...ipv4.slice(0, 2), ...ipv6.slice(0, 1)];
+}
+
+interface HttpResponseData {
+  status: number;
+  statusText: string;
+  location: string | undefined;
+  contentType: string;
+  body: string;
+}
+
+function createHeaderString(value: string | string[] | undefined): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && value.length > 0) return value[0];
+  return undefined;
+}
+
+function readNodeStreamWithLimit(
+  res: IncomingMessage,
+  req: ClientRequest,
+  maxBytes: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err: Error, decoder?: Transform) => {
+      if (settled) return;
+      settled = true;
+      decoder?.destroy();
+      res.destroy();
+      req.destroy();
+      reject(err);
+    };
+
+    const contentLengthHeader = createHeaderString(res.headers['content-length']);
+    if (contentLengthHeader) {
+      const declared = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        fail(new Error(`Response exceeds maximum allowed size (${declared} > ${maxBytes} bytes)`));
+        return;
+      }
+    }
+
+    let rawBytes = 0;
+    const encoding = (createHeaderString(res.headers['content-encoding']) ?? '')
+      .trim()
+      .toLowerCase();
+
+    let decoder: Transform | undefined;
+    if (encoding === 'gzip' || encoding === 'x-gzip') {
+      decoder = zlib.createGunzip();
+    } else if (encoding === 'deflate') {
+      decoder = zlib.createInflate();
+    } else if (encoding === 'br') {
+      decoder = zlib.createBrotliDecompress();
+    } else if (encoding !== '' && encoding !== 'identity') {
+      fail(new Error(`Unsupported content-encoding: "${encoding}"`));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let decodedBytes = 0;
+
+    res.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      rawBytes += buf.byteLength;
+      if (rawBytes > maxBytes) {
+        fail(new Error(`Response exceeds maximum allowed size (> ${maxBytes} bytes)`), decoder);
+      }
+    });
+
+    res.on('error', (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)), decoder);
+    });
+
+    const target: Readable = decoder ?? res;
+    if (decoder) {
+      res.pipe(decoder);
+    }
+
+    target.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      decodedBytes += buf.byteLength;
+      if (decodedBytes > maxBytes) {
+        fail(new Error(`Response exceeds maximum allowed size (> ${maxBytes} bytes)`), decoder);
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    target.on('error', (err) => {
+      fail(err instanceof Error ? err : new Error(String(err)), decoder);
+    });
+
+    target.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, decodedBytes).toString('utf8'));
+    });
+  });
+}
+
+function httpsRequestOnce(
+  url: URL,
+  candidate: DnsAddress,
+  signal: AbortSignal,
+  requestFn: HttpsRequestFn,
+): Promise<HttpResponseData> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (data: HttpResponseData) => {
+      if (settled) return;
+      settled = true;
+      resolve(data);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const pinnedLookup = (
+      _hostname: string,
+      opts:
+        | { all?: boolean }
+        | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+      callback?: (
+        err: NodeJS.ErrnoException | null,
+        address: string | LookupAddress[],
+        family?: number,
+      ) => void,
+    ) => {
+      if (typeof opts === 'function') {
+        opts(null, candidate.address, candidate.family);
+        return;
+      }
+      if (opts?.all) {
+        callback?.(null, [{ address: candidate.address, family: candidate.family }]);
+      } else {
+        callback?.(null, candidate.address, candidate.family);
+      }
+    };
+
+    const requestOptions: https.RequestOptions & { autoSelectFamily: boolean } = {
+      hostname: url.hostname,
+      port: url.port ? Number(url.port) : 443,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      servername: url.hostname,
+      agent: false,
+      autoSelectFamily: false,
+      signal,
+      lookup: pinnedLookup as https.RequestOptions['lookup'],
+      headers: {
+        'User-Agent': 'dsh-plugin-db-advisor/0.1.1 (+https://docs.oracle.com)',
+        Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
+        'Accept-Encoding': 'gzip, deflate, br',
+      },
+    };
+
+    let req: ClientRequest;
+    try {
+      req = requestFn(requestOptions, (res) => {
+        const status = res.statusCode ?? 0;
+        const statusText = res.statusMessage ?? '';
+        const location = createHeaderString(res.headers.location);
+        const contentType = createHeaderString(res.headers['content-type']) ?? 'text/html';
+
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finishResolve({ status, statusText, location, contentType, body: '' });
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          res.resume();
+          finishResolve({ status, statusText, location, contentType, body: '' });
+          return;
+        }
+
+        readNodeStreamWithLimit(res, req, MAX_RESPONSE_BYTES)
+          .then((body) => finishResolve({ status, statusText, location, contentType, body }))
+          .catch(finishReject);
+      });
+    } catch (err) {
+      finishReject(err);
+      return;
+    }
+
+    req.on('error', finishReject);
+    req.end();
+  });
+}
+
+async function httpsRequestWithFallback(
+  url: URL,
+  candidates: readonly DnsAddress[],
+  signal: AbortSignal,
+  requestFn: HttpsRequestFn,
+): Promise<HttpResponseData> {
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    try {
+      return await httpsRequestOnce(url, candidate, signal, requestFn);
+    } catch (err) {
+      lastError = err;
+      const code = extractErrorCode(err);
+      const canRetry =
+        i < candidates.length - 1 &&
+        !signal.aborted &&
+        code !== undefined &&
+        RETRYABLE_CONNECT_CODES.has(code);
+      if (!canRetry) {
+        throw err;
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 function combineSignals(callerSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
@@ -371,7 +650,8 @@ async function fetchOfficialText(
   const initialUrl = validateOfficialUrl(rawUrl, config.allowedDomains);
   const ttlHours = tier === 'index' ? config.indexTtlHours : config.pageTtlHours;
   const nowFn = deps.now ?? Date.now;
-  const fetchFn = deps.fetchImpl ?? fetch;
+  const fetchFn = deps.fetchImpl;
+  const httpsRequestFn = deps.httpsRequestImpl ?? https.request;
 
   if (!options.skipCache) {
     const cached = await readCache(config.cacheDir, tier, initialUrl.href, ttlHours, nowFn());
@@ -389,22 +669,51 @@ async function fetchOfficialText(
   const signal = combineSignals(callerSignal, config.timeoutMs);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    await assertHostnameNotPrivate(currentUrl.hostname, deps);
-    const response = await fetchFn(currentUrl.href, {
-      method: 'GET',
-      redirect: 'manual',
-      signal,
-      headers: {
-        'User-Agent': 'dsh-plugin-db-advisor/0.1 (+https://docs.oracle.com)',
-        Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
-      },
-    });
+    const validatedAddresses = await assertHostnameNotPrivate(currentUrl.hostname, deps);
 
-    if (response.status >= 300 && response.status < 400) {
-      const location = response.headers.get('location');
-      await response.body?.cancel().catch(() => {});
+    let status: number;
+    let statusText: string;
+    let location: string | undefined;
+    let contentType: string;
+    let body: string;
+
+    if (fetchFn) {
+      const response = await fetchFn(currentUrl.href, {
+        method: 'GET',
+        redirect: 'manual',
+        signal,
+        headers: {
+          'User-Agent': 'dsh-plugin-db-advisor/0.1.1 (+https://docs.oracle.com)',
+          Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
+        },
+      });
+      status = response.status;
+      statusText = response.statusText;
+      location = response.headers.get('location') ?? undefined;
+      contentType = response.headers.get('content-type') ?? 'text/html';
+
+      if (status >= 300 && status < 400) {
+        await response.body?.cancel().catch(() => {});
+        body = '';
+      } else if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        body = '';
+      } else {
+        body = await readBodyWithLimit(response, MAX_RESPONSE_BYTES);
+      }
+    } else {
+      const candidates = selectConnectAddresses(validatedAddresses, config.ipFamily);
+      const res = await httpsRequestWithFallback(currentUrl, candidates, signal, httpsRequestFn);
+      status = res.status;
+      statusText = res.statusText;
+      location = res.location;
+      contentType = res.contentType;
+      body = res.body;
+    }
+
+    if (status >= 300 && status < 400) {
       if (!location) {
-        throw new Error(`HTTP ${response.status} redirect without Location header from ${currentUrl.href}`);
+        throw new Error(`HTTP ${status} redirect without Location header from ${currentUrl.href}`);
       }
       if (hop === MAX_REDIRECTS) {
         throw new Error(`Exceeded maximum redirect count (${MAX_REDIRECTS}) from ${initialUrl.href}`);
@@ -414,13 +723,10 @@ async function fetchOfficialText(
       continue;
     }
 
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`HTTP ${response.status} ${response.statusText} for ${currentUrl.href}`);
+    if (status < 200 || status >= 300) {
+      throw new Error(`HTTP ${status} ${statusText} for ${currentUrl.href}`);
     }
 
-    const contentType = response.headers.get('content-type') ?? 'text/html';
-    const body = await readBodyWithLimit(response, MAX_RESPONSE_BYTES);
     const fetchedAt = nowFn();
 
     if (!options.skipCache) {

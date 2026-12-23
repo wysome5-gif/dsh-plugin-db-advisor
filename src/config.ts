@@ -3,6 +3,14 @@ import path from 'node:path';
 
 export type DbEngine = 'oracle' | 'mysql' | 'mariadb' | 'postgres';
 
+export type IpFamily = 'auto' | 'ipv4' | 'ipv6';
+
+export const IP_FAMILIES: readonly IpFamily[] = Object.freeze([
+  'auto',
+  'ipv4',
+  'ipv6',
+]);
+
 export type OracleBook =
   | 'errmg'
   | 'sqlrf'
@@ -47,6 +55,7 @@ export interface Config {
   cacheDir: string;
   indexTtlHours: number;
   pageTtlHours: number;
+  ipFamily: IpFamily;
   allowedDomains: string[];
 }
 
@@ -102,6 +111,14 @@ export function resolveCacheDir(cacheDir: string): string {
   return path.resolve(trimmed);
 }
 
+function normalizeIpFamily(value: unknown): IpFamily {
+  if (value === undefined) return 'auto';
+  if (typeof value !== 'string' || !IP_FAMILIES.includes(value as IpFamily)) {
+    throw new Error(`db-advisor: ipFamily must be one of ${IP_FAMILIES.join(' | ')}`);
+  }
+  return value as IpFamily;
+}
+
 export function resolveConfig(raw: PartialConfig = {}): Config {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('db-advisor: config must be an object');
@@ -115,6 +132,7 @@ export function resolveConfig(raw: PartialConfig = {}): Config {
     cacheDir: normalizeString('cacheDir', raw.cacheDir, '~/.cache/dsh-plugin-db-advisor'),
     indexTtlHours: assertPositiveFinite('indexTtlHours', raw.indexTtlHours, 168),
     pageTtlHours: assertPositiveFinite('pageTtlHours', raw.pageTtlHours, 48),
+    ipFamily: normalizeIpFamily(raw.ipFamily),
     allowedDomains: normalizeDomains(raw.allowedDomains),
   };
 }

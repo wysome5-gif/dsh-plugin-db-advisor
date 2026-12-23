@@ -11,6 +11,8 @@
         cacheDir: "~/.cache/dsh-plugin-db-advisor"
         indexTtlHours: 168
         pageTtlHours: 48
+        # 网络协议族策略："auto"（IPv4 优先且禁用 happy-eyeballs，规避无 IPv6 路由环境超时）| "ipv4" | "ipv6"
+        ipFamily: "auto"
         allowedDomains:
           - docs.oracle.com
           - dev.mysql.com

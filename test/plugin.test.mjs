@@ -13,11 +13,15 @@ import {
   resolveConfig,
   lookupOfficialDocs,
 } from '../lib/index.js';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import zlib from 'node:zlib';
 import {
   MAX_OUTPUT_CHARS,
   MAX_RESPONSE_BYTES,
   validateOfficialUrl,
   isPrivateOrReservedIp,
+  selectConnectAddresses,
   extractOracleErrorSection,
   parseMariaDbLlmsTxt,
   sliceMarkdownByQuery,
@@ -74,6 +78,10 @@ test('resolveConfig provides defaults and validates invalid fields', () => {
   assert.equal(cfg.timeoutMs, 12000);
   assert.equal(cfg.indexTtlHours, 168);
   assert.equal(cfg.pageTtlHours, 48);
+  assert.equal(cfg.ipFamily, 'auto');
+  assert.equal(resolveConfig({ ipFamily: 'ipv4' }).ipFamily, 'ipv4');
+  assert.equal(resolveConfig({ ipFamily: 'ipv6' }).ipFamily, 'ipv6');
+  assert.throws(() => resolveConfig({ ipFamily: 'dual' }));
   assert.deepEqual(cfg.allowedDomains, [
     'docs.oracle.com',
     'dev.mysql.com',
@@ -391,6 +399,194 @@ test('Oracle sqlrf TOC scoring, Postgres #docContent, MySQL refman preference, M
     const sliced = sliceMarkdownByQuery(longMd, 'AccessExclusiveLock', 600);
     assert.ok(sliced.length <= 650);
     assert.match(sliced, /AccessExclusiveLock detail here/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('selectConnectAddresses enforces IPv4-first ordering and family filters', () => {
+  const mixed = [
+    { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+    { address: '2606:2800:220:1:248:1893:25c8:1947', family: 6 },
+    { address: '203.0.113.10', family: 4 },
+    { address: '203.0.113.11', family: 4 },
+    { address: '203.0.113.12', family: 4 },
+  ];
+
+  // auto puts up to 2 IPv4 first, then 1 IPv6 fallback (capped at 3)
+  assert.deepEqual(selectConnectAddresses(mixed, 'auto'), [
+    { address: '203.0.113.10', family: 4 },
+    { address: '203.0.113.11', family: 4 },
+    { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+  ]);
+
+  // auto with only IPv6 still returns up to 3 IPv6 records
+  const v6Only = mixed.filter((a) => a.family === 6);
+  assert.deepEqual(selectConnectAddresses(v6Only, 'auto'), v6Only);
+
+  // ipv4 filters out IPv6 and throws when none exist
+  assert.deepEqual(selectConnectAddresses(mixed, 'ipv4'), [
+    { address: '203.0.113.10', family: 4 },
+    { address: '203.0.113.11', family: 4 },
+    { address: '203.0.113.12', family: 4 },
+  ]);
+  assert.throws(() => selectConnectAddresses(v6Only, 'ipv4'), /No IPv4/);
+
+  // ipv6 filters out IPv4 and throws when none exist
+  const v4Only = mixed.filter((a) => a.family === 4);
+  assert.deepEqual(selectConnectAddresses(mixed, 'ipv6'), v6Only);
+  assert.throws(() => selectConnectAddresses(v4Only, 'ipv6'), /No IPv6/);
+});
+
+test('native node:https transport pins validated IPs, disables autoSelectFamily, decompresses gzip/br, follows redirects, and retries ENETUNREACH', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'db-advisor-https-'));
+  try {
+    const config = makeTempConfig(tmpDir, { ipFamily: 'auto' });
+    const observedCalls = [];
+
+    function makeMockRequest(handler) {
+      return (options, callback) => {
+        const req = new EventEmitter();
+        req.destroyed = false;
+        req.destroy = () => {
+          req.destroyed = true;
+          return req;
+        };
+        req.end = () => {
+          queueMicrotask(() => {
+            const lookupAll = [];
+            const lookupSingle = [];
+            options.lookup(options.hostname, { all: true }, (err, list) => {
+              lookupAll.push({ err, list });
+            });
+            options.lookup(options.hostname, (err, addr, family) => {
+              lookupSingle.push({ err, addr, family });
+            });
+            observedCalls.push({ options, lookupAll, lookupSingle });
+            handler(options, req, callback, lookupSingle[0]);
+          });
+        };
+        return req;
+      };
+    }
+
+    function sendMockResponse(callback, statusCode, headers, payload) {
+      const res = new PassThrough();
+      res.statusCode = statusCode;
+      res.statusMessage = statusCode === 200 ? 'OK' : statusCode === 302 ? 'Found' : 'Err';
+      res.headers = headers;
+      callback(res);
+      if (payload !== undefined && payload.length > 0) {
+        res.end(payload);
+      } else {
+        res.end();
+      }
+    }
+
+    // 1. First IPv4 fails with ENETUNREACH -> retries second IPv4, follows 302 redirect, decompresses gzip
+    const gzipPayload = zlib.gzipSync(
+      Buffer.from('<html><body><article><h1>Oracle 19c</h1><p>ORA-08104 gzip body.</p></article></body></html>'),
+    );
+    let attempt = 0;
+    const out = await lookupOfficialDocs(
+      {
+        engine: 'oracle',
+        query: 'ORA-08104',
+        directUrl: 'https://docs.oracle.com/en/database/oracle/oracle-database/19/errmg/start.html',
+      },
+      config,
+      undefined,
+      {
+        dnsLookup: async () => [
+          { address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 },
+          { address: '203.0.113.10', family: 4 },
+          { address: '203.0.113.11', family: 4 },
+        ],
+        httpsRequestImpl: makeMockRequest((options, req, callback, picked) => {
+          attempt += 1;
+          assert.equal(options.autoSelectFamily, false);
+          assert.equal(options.agent, false);
+          assert.equal(options.servername, 'docs.oracle.com');
+          if (attempt === 1) {
+            assert.equal(picked.addr, '203.0.113.10');
+            assert.equal(picked.family, 4);
+            const err = Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH' });
+            req.emit('error', err);
+            return;
+          }
+          if (attempt === 2) {
+            assert.equal(picked.addr, '203.0.113.11');
+            sendMockResponse(callback, 302, {
+              location: 'https://docs.oracle.com/en/database/oracle/oracle-database/19/errmg/final.html',
+            });
+            return;
+          }
+          assert.equal(options.path, '/en/database/oracle/oracle-database/19/errmg/final.html');
+          sendMockResponse(
+            callback,
+            200,
+            { 'content-type': 'text/html; charset=utf-8', 'content-encoding': 'gzip' },
+            gzipPayload,
+          );
+        }),
+      },
+    );
+    assert.equal(attempt, 3);
+    assert.match(out, /ORA-08104 gzip body/);
+    assert.deepEqual(observedCalls[0].lookupAll[0].list, [
+      { address: '203.0.113.10', family: 4 },
+    ]);
+
+    // 2. Brotli decompression
+    const brPayload = zlib.brotliCompressSync(
+      Buffer.from('<html><body><div id="docContent"><h1>PG 16</h1><p>brotli doc ok.</p></div></body></html>'),
+    );
+    const brOut = await lookupOfficialDocs(
+      {
+        engine: 'postgres',
+        query: 'brotli',
+        directUrl: 'https://www.postgresql.org/docs/16/br-test.html',
+      },
+      config,
+      undefined,
+      {
+        dnsLookup: publicDns(),
+        httpsRequestImpl: makeMockRequest((_options, _req, callback) => {
+          sendMockResponse(
+            callback,
+            200,
+            { 'content-type': 'text/html', 'content-encoding': 'br' },
+            brPayload,
+          );
+        }),
+      },
+    );
+    assert.match(brOut, /brotli doc ok/);
+
+    // 3. Decompression bomb / oversized decoded payload blocked
+    const bombGzip = zlib.gzipSync(Buffer.alloc(MAX_RESPONSE_BYTES + 2048, 0x61));
+    assert.ok(bombGzip.byteLength < MAX_RESPONSE_BYTES);
+    const bombOut = await lookupOfficialDocs(
+      {
+        engine: 'postgres',
+        query: 'bomb',
+        directUrl: 'https://www.postgresql.org/docs/16/bomb.html',
+      },
+      config,
+      undefined,
+      {
+        dnsLookup: publicDns(),
+        httpsRequestImpl: makeMockRequest((_options, _req, callback) => {
+          sendMockResponse(
+            callback,
+            200,
+            { 'content-type': 'text/plain', 'content-encoding': 'gzip' },
+            bombGzip,
+          );
+        }),
+      },
+    );
+    assert.match(bombOut, /exceeds maximum allowed size/i);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

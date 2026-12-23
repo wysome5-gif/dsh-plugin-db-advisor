@@ -4,6 +4,7 @@ import {
   resolveConfig,
   type Config,
   type DbEngine,
+  type IpFamily,
   type OracleBook,
   type PartialConfig,
 } from './config.js';
@@ -13,7 +14,7 @@ import { lookupOfficialDocs, type LookupParams } from './fetcher.js';
 export const name = 'db-advisor';
 export const inject = ['tools'] as const;
 
-export type { Config, PartialConfig, DbEngine, OracleBook, LookupParams };
+export type { Config, PartialConfig, DbEngine, IpFamily, OracleBook, LookupParams };
 export { resolveConfig, lookupOfficialDocs };
 
 function parseLookupArgs(rawArgs: unknown): LookupParams {

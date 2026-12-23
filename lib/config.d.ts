@@ -1,4 +1,6 @@
 export type DbEngine = 'oracle' | 'mysql' | 'mariadb' | 'postgres';
+export type IpFamily = 'auto' | 'ipv4' | 'ipv6';
+export declare const IP_FAMILIES: readonly IpFamily[];
 export type OracleBook = 'errmg' | 'sqlrf' | 'arpls' | 'sutil' | 'refrn' | 'cwadd' | 'racad' | 'ostmg';
 export declare const SUPPORTED_ENGINES: readonly DbEngine[];
 export declare const ORACLE_BOOKS: readonly OracleBook[];
@@ -12,6 +14,7 @@ export interface Config {
     cacheDir: string;
     indexTtlHours: number;
     pageTtlHours: number;
+    ipFamily: IpFamily;
     allowedDomains: string[];
 }
 export type PartialConfig = Partial<Config>;
