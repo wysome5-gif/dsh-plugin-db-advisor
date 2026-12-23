@@ -1,0 +1,1055 @@
+import { createHash, randomBytes } from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import path from 'node:path';
+import * as cheerio from 'cheerio';
+import TurndownService from 'turndown';
+import {
+  resolveCacheDir,
+  type Config,
+  type DbEngine,
+  type OracleBook,
+} from './config.js';
+
+export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
+export const MAX_REDIRECTS = 5;
+export const MAX_OUTPUT_CHARS = 5600;
+const MAX_SECTION_CHARS = 4600;
+const HOUR_MS = 3_600_000;
+
+export interface LookupParams {
+  engine: DbEngine;
+  query: string;
+  version?: string;
+  book?: OracleBook;
+  directUrl?: string;
+}
+
+export interface DnsAddress {
+  address: string;
+  family: number;
+}
+
+export interface FetcherDeps {
+  fetchImpl?: typeof fetch;
+  dnsLookup?: (hostname: string) => Promise<DnsAddress[]>;
+  now?: () => number;
+}
+
+interface CacheRecord {
+  url: string;
+  contentType: string;
+  body: string;
+  fetchedAt: number;
+}
+
+interface FetchResult {
+  url: string;
+  contentType: string;
+  body: string;
+  fromCache: boolean;
+}
+
+interface LinkEntry {
+  url: string;
+  title: string;
+}
+
+interface MariaDbDocEntry {
+  title: string;
+  url: string;
+  description: string;
+}
+
+const turndown = new TurndownService({
+  headingStyle: 'atx',
+  codeBlockStyle: 'fenced',
+  bulletListMarker: '-',
+});
+
+const STRIP_SELECTORS = [
+  'script',
+  'style',
+  'noscript',
+  'iframe',
+  'object',
+  'embed',
+  'svg',
+  'nav',
+  'header',
+  'footer',
+  'aside',
+  '.navheader',
+  '.navfooter',
+  '#docVersions',
+  '.doc-versions',
+  '.sidebar',
+  '.breadcrumb',
+  '.breadcrumbs',
+  '.toc',
+  '.page-toc',
+  '#pgSideWrap',
+  '#docNav',
+  '.site-header',
+  '.site-footer',
+].join(', ');
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'how', 'why',
+  'what', 'when', 'where', 'are', 'was', 'were', 'not', 'but', 'can', 'use',
+  'using', 'sql', 'error', 'database', 'oracle', 'mysql', 'mariadb', 'postgres',
+  'postgresql',
+]);
+
+const ERROR_CODE_RE = /\b(ORA|TNS|RMAN|CRS|PRCR|PROC|CLSR|CLS|ASM|PLS|SQL|KUP|IMP|EXP|LPX|SP2)-(\d{3,6})\b/i;
+
+function parseIpv4ToInt(ip: string): number | undefined {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return undefined;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined;
+    const n = Number(part);
+    if (n < 0 || n > 255) return undefined;
+    value = ((value << 8) | n) >>> 0;
+  }
+  return value;
+}
+
+function isPrivateIpv4(ip: string): boolean {
+  const n = parseIpv4ToInt(ip);
+  if (n === undefined) return true;
+  // 0.0.0.0/8 (unspecified / this network)
+  if (((n & 0xff000000) >>> 0) === 0x00000000) return true;
+  // 10.0.0.0/8 (private)
+  if (((n & 0xff000000) >>> 0) === 0x0a000000) return true;
+  // 100.64.0.0/10 (carrier-grade NAT)
+  if (((n & 0xffc00000) >>> 0) === 0x64400000) return true;
+  // 127.0.0.0/8 (loopback)
+  if (((n & 0xff000000) >>> 0) === 0x7f000000) return true;
+  // 169.254.0.0/16 (link-local / cloud metadata)
+  if (((n & 0xffff0000) >>> 0) === 0xa9fe0000) return true;
+  // 172.16.0.0/12 (private)
+  if (((n & 0xfff00000) >>> 0) === 0xac100000) return true;
+  // 192.0.0.0/24 (IETF protocol assignments)
+  if (((n & 0xffffff00) >>> 0) === 0xc0000000) return true;
+  // 192.168.0.0/16 (private)
+  if (((n & 0xffff0000) >>> 0) === 0xc0a80000) return true;
+  // 198.18.0.0/15 (benchmarking)
+  if (((n & 0xfffe0000) >>> 0) === 0xc6120000) return true;
+  // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved)
+  if (((n & 0xe0000000) >>> 0) === 0xe0000000) return true;
+  return false;
+}
+
+function expandIpv6(ip: string): number[] | undefined {
+  const zoneIdx = ip.indexOf('%');
+  const clean = zoneIdx === -1 ? ip : ip.slice(0, zoneIdx);
+  let normalized = clean.toLowerCase();
+
+  // Convert trailing dotted-quad IPv4 (e.g., ::ffff:127.0.0.1) to two hex groups
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon !== -1 && normalized.includes('.')) {
+    const tail = normalized.slice(lastColon + 1);
+    const ipv4Int = parseIpv4ToInt(tail);
+    if (ipv4Int === undefined) return undefined;
+    const hi = ((ipv4Int >>> 16) & 0xffff).toString(16);
+    const lo = (ipv4Int & 0xffff).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = normalized.split('::');
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return undefined;
+  if (halves.length === 2 && missing < 0) return undefined;
+  const groups = [...left, ...Array<string>(Math.max(0, missing)).fill('0'), ...right];
+  if (groups.length !== 8) return undefined;
+
+  const nums: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
+    nums.push(Number.parseInt(g, 16));
+  }
+  return nums;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const trimmed = ip.trim().replace(/^\[|\]$/g, '');
+  const version = net.isIP(trimmed);
+  if (version === 4) {
+    return isPrivateIpv4(trimmed);
+  }
+  if (version === 6) {
+    const g = expandIpv6(trimmed);
+    if (!g) return true;
+    // All zeros (::) or loopback (::1)
+    const firstSevenZero =
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0;
+    if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true;
+    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+    const firstFiveZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    if (firstFiveZero && (g[5] === 0xffff || g[5] === 0)) {
+      const hi = g[6] ?? 0;
+      const lo = g[7] ?? 0;
+      const mapped = `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateIpv4(mapped);
+    }
+    const g0 = g[0] ?? 0;
+    // fc00::/7 (unique local)
+    if ((g0 & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local)
+    if ((g0 & 0xffc0) === 0xfe80) return true;
+    // ff00::/8 (multicast)
+    if ((g0 & 0xff00) === 0xff00) return true;
+    // 2001:db8::/32 (documentation)
+    if (g0 === 0x2001 && g[1] === 0x0db8) return true;
+    return false;
+  }
+  return true;
+}
+
+export function validateOfficialUrl(rawUrl: string, allowedDomains: readonly string[]): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Blocked non-HTTPS URL protocol: "${parsed.protocol}"`);
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new Error('Blocked URL containing embedded credentials');
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (
+    hostname === '' ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new Error(`Blocked local/internal hostname: "${hostname}"`);
+  }
+  const unbracketed = hostname.replace(/^\[|\]$/g, '');
+  if (net.isIP(unbracketed) !== 0) {
+    throw new Error(`Blocked IP literal hostname: "${hostname}"`);
+  }
+  const allowedSet = new Set(allowedDomains.map((d) => d.toLowerCase().replace(/\.$/, '')));
+  if (!allowedSet.has(hostname)) {
+    throw new Error(`Blocked non-whitelisted domain: "${hostname}"`);
+  }
+  return parsed;
+}
+
+async function assertHostnameNotPrivate(
+  hostname: string,
+  deps: FetcherDeps,
+): Promise<void> {
+  const resolver =
+    deps.dnsLookup ??
+    (async (host: string): Promise<DnsAddress[]> => {
+      const results = await dns.lookup(host, { all: true, verbatim: true });
+      return results.map((r) => ({ address: r.address, family: r.family }));
+    });
+  const addresses = await resolver(hostname);
+  if (addresses.length === 0) {
+    throw new Error(`DNS resolution returned no addresses for "${hostname}"`);
+  }
+  for (const entry of addresses) {
+    if (isPrivateOrReservedIp(entry.address)) {
+      throw new Error(`Blocked SSRF target IP ${entry.address} resolved from "${hostname}"`);
+    }
+  }
+}
+
+function combineSignals(callerSignal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!callerSignal) return timeoutSignal;
+  return AbortSignal.any([callerSignal, timeoutSignal]);
+}
+
+function cacheFilePath(cacheDir: string, tier: 'index' | 'page', url: string): string {
+  const hash = createHash('sha256').update(url).digest('hex');
+  return path.join(resolveCacheDir(cacheDir), tier, `${hash}.json`);
+}
+
+async function readCache(
+  cacheDir: string,
+  tier: 'index' | 'page',
+  url: string,
+  ttlHours: number,
+  nowMs: number,
+): Promise<CacheRecord | undefined> {
+  try {
+    const file = cacheFilePath(cacheDir, tier, url);
+    const raw = await fs.readFile(file, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<CacheRecord>;
+    if (
+      typeof parsed.body !== 'string' ||
+      typeof parsed.url !== 'string' ||
+      typeof parsed.contentType !== 'string' ||
+      typeof parsed.fetchedAt !== 'number'
+    ) {
+      return undefined;
+    }
+    const maxAgeMs = ttlHours * HOUR_MS;
+    if (nowMs - parsed.fetchedAt > maxAgeMs) {
+      return undefined;
+    }
+    return parsed as CacheRecord;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeCache(
+  cacheDir: string,
+  tier: 'index' | 'page',
+  record: CacheRecord,
+): Promise<void> {
+  try {
+    const file = cacheFilePath(cacheDir, tier, record.url);
+    const dir = path.dirname(file);
+    await fs.mkdir(dir, { recursive: true });
+    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(record), 'utf8');
+    await fs.rename(tmp, file);
+  } catch {
+    // Disk cache failures must never abort documentation lookups.
+  }
+}
+
+async function readBodyWithLimit(response: Response, maxBytes: number): Promise<string> {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Response exceeds maximum allowed size (${declared} > ${maxBytes} bytes)`);
+    }
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`Response exceeds maximum allowed size (> ${maxBytes} bytes)`);
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Response exceeds maximum allowed size (> ${maxBytes} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+async function fetchOfficialText(
+  rawUrl: string,
+  tier: 'index' | 'page',
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+  options: { skipCache?: boolean } = {},
+): Promise<FetchResult> {
+  const initialUrl = validateOfficialUrl(rawUrl, config.allowedDomains);
+  const ttlHours = tier === 'index' ? config.indexTtlHours : config.pageTtlHours;
+  const nowFn = deps.now ?? Date.now;
+  const fetchFn = deps.fetchImpl ?? fetch;
+
+  if (!options.skipCache) {
+    const cached = await readCache(config.cacheDir, tier, initialUrl.href, ttlHours, nowFn());
+    if (cached) {
+      return {
+        url: cached.url,
+        contentType: cached.contentType,
+        body: cached.body,
+        fromCache: true,
+      };
+    }
+  }
+
+  let currentUrl = initialUrl;
+  const signal = combineSignals(callerSignal, config.timeoutMs);
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    await assertHostnameNotPrivate(currentUrl.hostname, deps);
+    const response = await fetchFn(currentUrl.href, {
+      method: 'GET',
+      redirect: 'manual',
+      signal,
+      headers: {
+        'User-Agent': 'dsh-plugin-db-advisor/0.1 (+https://docs.oracle.com)',
+        Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
+      },
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      await response.body?.cancel().catch(() => {});
+      if (!location) {
+        throw new Error(`HTTP ${response.status} redirect without Location header from ${currentUrl.href}`);
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new Error(`Exceeded maximum redirect count (${MAX_REDIRECTS}) from ${initialUrl.href}`);
+      }
+      const nextRaw = new URL(location, currentUrl).href;
+      currentUrl = validateOfficialUrl(nextRaw, config.allowedDomains);
+      continue;
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${response.status} ${response.statusText} for ${currentUrl.href}`);
+    }
+
+    const contentType = response.headers.get('content-type') ?? 'text/html';
+    const body = await readBodyWithLimit(response, MAX_RESPONSE_BYTES);
+    const fetchedAt = nowFn();
+
+    if (!options.skipCache) {
+      const record: CacheRecord = {
+        url: currentUrl.href,
+        contentType,
+        body,
+        fetchedAt,
+      };
+      await writeCache(config.cacheDir, tier, record);
+      if (currentUrl.href !== initialUrl.href) {
+        await writeCache(config.cacheDir, tier, { ...record, url: initialUrl.href });
+      }
+    }
+
+    return {
+      url: currentUrl.href,
+      contentType,
+      body,
+      fromCache: false,
+    };
+  }
+
+  throw new Error(`Exceeded maximum redirect count (${MAX_REDIRECTS}) from ${initialUrl.href}`);
+}
+
+function tokenizeQuery(query: string): string[] {
+  const tokens = query
+    .toLowerCase()
+    .split(/[^a-z0-9_-]+/)
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+  const unique: string[] = [];
+  for (const t of tokens) {
+    if (!unique.includes(t)) unique.push(t);
+    for (const part of t.split(/[_-]+/)) {
+      if (part.length >= 2 && !STOP_WORDS.has(part) && !unique.includes(part)) {
+        unique.push(part);
+      }
+    }
+  }
+  return unique;
+}
+
+export function scoreTextMatch(text: string, query: string): number {
+  const haystack = text.toLowerCase();
+  const qLower = query.trim().toLowerCase();
+  if (!haystack || !qLower) return 0;
+
+  let score = 0;
+  if (haystack.includes(qLower)) {
+    score += 20;
+  }
+  const tokens = tokenizeQuery(query);
+  for (const token of tokens) {
+    if (haystack.includes(token)) {
+      score += token.length >= 5 ? 5 : 3;
+      const wordBoundary = new RegExp(`\\b${escapeRegExp(token)}\\b`, 'i');
+      if (wordBoundary.test(text)) {
+        score += 2;
+      }
+    }
+  }
+  return score;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function cleanWhitespace(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function htmlToMarkdown(html: string, engine: DbEngine): string {
+  const $ = cheerio.load(html);
+  $(STRIP_SELECTORS).remove();
+
+  let container: cheerio.Cheerio<any>;
+  switch (engine) {
+    case 'postgres':
+      container = $('#docContent').first();
+      if (container.length === 0) container = $('main, article, body').first();
+      break;
+    case 'oracle':
+      container = $('article, #content, .body, main').first();
+      if (container.length === 0) container = $('body').first();
+      break;
+    case 'mysql':
+      container = $('#docs-body, .section, .chapter, main').first();
+      if (container.length === 0) container = $('body').first();
+      break;
+    case 'mariadb':
+      container = $('article, main, .content').first();
+      if (container.length === 0) container = $('body').first();
+      break;
+  }
+
+  const fragmentHtml = container.html() ?? $.html();
+  // Preserve underscores verbatim in database identifiers (e.g., DBMS_REPAIR, pg_wal, performance_schema).
+  return cleanWhitespace(turndown.turndown(fragmentHtml).replace(/\\_/g, '_'));
+}
+
+function formatContentToMarkdown(result: FetchResult, engine: DbEngine): string {
+  const ct = result.contentType.toLowerCase();
+  if (
+    ct.includes('text/markdown') ||
+    ct.includes('text/plain') ||
+    result.url.toLowerCase().endsWith('.md')
+  ) {
+    return cleanWhitespace(result.body);
+  }
+  return htmlToMarkdown(result.body, engine);
+}
+
+export function sliceMarkdownByQuery(
+  markdown: string,
+  query: string,
+  maxChars = MAX_SECTION_CHARS,
+): string {
+  const cleaned = cleanWhitespace(markdown);
+  if (cleaned.length <= maxChars) return cleaned;
+
+  const lines = cleaned.split('\n');
+  const sections: string[] = [];
+  let current: string[] = [];
+  for (const line of lines) {
+    if (/^#{1,4}\s+/.test(line) && current.length > 0) {
+      sections.push(current.join('\n').trim());
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length > 0) sections.push(current.join('\n').trim());
+
+  if (sections.length <= 1) {
+    const idx = cleaned.toLowerCase().indexOf(query.trim().toLowerCase());
+    if (idx === -1) return `${cleaned.slice(0, maxChars - 30)}\n\n...(内容已截断)`;
+    const start = Math.max(0, idx - Math.floor(maxChars * 0.25));
+    const end = Math.min(cleaned.length, start + maxChars - 30);
+    const prefix = start > 0 ? '...(前略)\n\n' : '';
+    const suffix = end < cleaned.length ? '\n\n...(内容已截断)' : '';
+    return `${prefix}${cleaned.slice(start, end)}${suffix}`;
+  }
+
+  const scored = sections
+    .map((text, index) => ({
+      text,
+      index,
+      score: scoreTextMatch(text, query) + (index === 0 ? 1 : 0),
+    }))
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+
+  const selected: { index: number; text: string }[] = [];
+  let used = 0;
+  for (const sec of scored) {
+    if (sec.score === 0 && selected.length > 0) continue;
+    const needed = sec.text.length + (selected.length > 0 ? 8 : 0);
+    if (used + needed <= maxChars) {
+      selected.push({ index: sec.index, text: sec.text });
+      used += needed;
+    } else if (selected.length === 0) {
+      selected.push({
+        index: sec.index,
+        text: `${sec.text.slice(0, Math.max(200, maxChars - 30))}\n\n...(内容已截断)`,
+      });
+      used = maxChars;
+      break;
+    }
+  }
+
+  if (selected.length === 0) {
+    return `${cleaned.slice(0, maxChars - 30)}\n\n...(内容已截断)`;
+  }
+
+  selected.sort((a, b) => a.index - b.index);
+  return selected.map((s) => s.text).join('\n\n---\n\n');
+}
+
+function normalizeOracleVersion(version: string): string {
+  const m = version.trim().match(/^(\d{2})/);
+  return m?.[1] ?? version.trim();
+}
+
+function normalizeMajorVersion(version: string): string {
+  const m = version.trim().match(/^(\d+)/);
+  return m?.[1] ?? version.trim();
+}
+
+function parseOracleErrorCode(query: string): { prefix: string; num: number; code: string } | undefined {
+  const match = query.match(ERROR_CODE_RE);
+  if (!match || !match[1] || !match[2]) return undefined;
+  const prefix = match[1].toUpperCase();
+  const numStr = match[2];
+  return {
+    prefix,
+    num: Number.parseInt(numStr, 10),
+    code: `${prefix}-${numStr}`,
+  };
+}
+
+export function extractOracleErrorSection(htmlOrText: string, errorCode: string): string | undefined {
+  const normalizedCode = errorCode.trim().toUpperCase();
+  const plain = htmlOrText.includes('<') ? htmlToMarkdown(htmlOrText, 'oracle') : cleanWhitespace(htmlOrText);
+
+  const codePattern = new RegExp(`(?:^|\\n)\\s*(?:#+\\s*|\\*{0,2})${escapeRegExp(normalizedCode)}\\b`, 'i');
+  const startMatch = codePattern.exec(plain);
+  if (!startMatch) return undefined;
+
+  const startOffset = startMatch.index === 0 ? 0 : startMatch.index + (plain[startMatch.index] === '\n' ? 1 : 0);
+  const tail = plain.slice(startOffset);
+
+  // Stop at the next error code heading (same or another Oracle facility prefix).
+  const nextErrorRe = /\n\s*(?:#+\s*|\*{0,2})(?:ORA|TNS|RMAN|CRS|PRCR|PROC|CLSR|CLS|ASM|PLS|SQL|KUP|IMP|EXP|LPX|SP2)-\d{3,6}\b/gi;
+  nextErrorRe.lastIndex = normalizedCode.length + 1;
+  const nextMatch = nextErrorRe.exec(tail);
+  const section = nextMatch ? tail.slice(0, nextMatch.index) : tail;
+  const trimmed = section.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_SECTION_CHARS) : undefined;
+}
+
+function parseRangeFromLinkText(prefix: string, text: string): { start: number; end: number } | undefined {
+  const rangeRe = new RegExp(`\\b${escapeRegExp(prefix)}-(\\d+)\\s+(?:to|-)\\s+${escapeRegExp(prefix)}-(\\d+)\\b`, 'i');
+  const match = text.match(rangeRe);
+  if (match && match[1] && match[2]) {
+    return {
+      start: Number.parseInt(match[1], 10),
+      end: Number.parseInt(match[2], 10),
+    };
+  }
+  const compactRe = new RegExp(`\\b${escapeRegExp(prefix)}-(\\d+)\\s*(?:to|–|—|-)\\s*(\\d+)\\b`, 'i');
+  const compact = text.match(compactRe);
+  if (compact && compact[1] && compact[2]) {
+    return {
+      start: Number.parseInt(compact[1], 10),
+      end: Number.parseInt(compact[2], 10),
+    };
+  }
+  return undefined;
+}
+
+function extractLinks(html: string, baseUrl: string, allowedDomains: readonly string[]): LinkEntry[] {
+  const $ = cheerio.load(html);
+  const entries: LinkEntry[] = [];
+  const seen = new Set<string>();
+  $('a[href]').each((_idx, el) => {
+    const href = $(el).attr('href');
+    if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:')) {
+      return;
+    }
+    let resolved: URL;
+    try {
+      resolved = new URL(href, baseUrl);
+      resolved.hash = '';
+      validateOfficialUrl(resolved.href, allowedDomains);
+    } catch {
+      return;
+    }
+    if (seen.has(resolved.href)) return;
+    const title = $(el).text().replace(/\s+/g, ' ').trim();
+    if (!title) return;
+    seen.add(resolved.href);
+    entries.push({ url: resolved.href, title });
+  });
+  return entries;
+}
+
+export function parseMariaDbLlmsTxt(content: string, allowedDomains: readonly string[]): MariaDbDocEntry[] {
+  const entries: MariaDbDocEntry[] = [];
+  const seen = new Set<string>();
+  const lineRe = /^\s*[-*]\s*\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)(?:\s*:\s*(.*))?$/;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const match = rawLine.match(lineRe);
+    if (!match || !match[1] || !match[2]) continue;
+    const title = match[1].trim();
+    const url = match[2].trim();
+    const description = (match[3] ?? '').trim();
+    try {
+      const validated = validateOfficialUrl(url, allowedDomains);
+      if (seen.has(validated.href)) continue;
+      seen.add(validated.href);
+      entries.push({ title, url: validated.href, description });
+    } catch {
+      // Ignore any external or non-whitelisted links inside llms.txt.
+    }
+  }
+  return entries;
+}
+
+function truncateFinalOutput(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_OUTPUT_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_OUTPUT_CHARS - 28)}\n\n...(输出已按上限截断)`;
+}
+
+function formatFallback(params: LookupParams, reason: string, attemptedUrl?: string): string {
+  const lines = [
+    `[db_official_doc_lookup] 未能实时获取匹配的官方文档原文。`,
+    `- 引擎: ${params.engine}`,
+    `- 检索词: ${params.query}`,
+  ];
+  if (params.version) lines.push(`- 版本: ${params.version}`);
+  if (params.book) lines.push(`- 手册: ${params.book}`);
+  if (attemptedUrl) lines.push(`- 尝试地址: ${attemptedUrl}`);
+  lines.push(`- 原因: ${reason}`);
+  lines.push('');
+  lines.push('请按降级规范在回复开头声明未能实时拉取官方文档原文，严禁伪造链接或原文措辞。');
+  return lines.join('\n');
+}
+
+function isCallerAbortError(error: unknown, callerSignal: AbortSignal | undefined): boolean {
+  if (!callerSignal?.aborted) return false;
+  if (error instanceof Error && error.name === 'AbortError') return true;
+  return true;
+}
+
+async function fetchOracleToc(
+  version: string,
+  book: OracleBook,
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+): Promise<FetchResult> {
+  const base = `https://docs.oracle.com/en/database/oracle/oracle-database/${encodeURIComponent(version)}/${encodeURIComponent(book)}/`;
+  try {
+    return await fetchOfficialText(`${base}toc.htm`, 'index', config, callerSignal, deps);
+  } catch (err) {
+    if (isCallerAbortError(err, callerSignal)) throw err;
+    return await fetchOfficialText(`${base}index.html`, 'index', config, callerSignal, deps);
+  }
+}
+
+async function lookupOracle(
+  params: LookupParams,
+  version: string,
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+): Promise<string> {
+  const oracleVer = normalizeOracleVersion(version);
+  const errorInfo = parseOracleErrorCode(params.query);
+  const book: OracleBook = params.book ?? (errorInfo ? 'errmg' : 'sqlrf');
+  const toc = await fetchOracleToc(oracleVer, book, config, callerSignal, deps);
+  const links = extractLinks(toc.body, toc.url, config.allowedDomains);
+
+  if (book === 'errmg' && errorInfo) {
+    const rangeCandidates = links.filter((link) => {
+      const range = parseRangeFromLinkText(errorInfo.prefix, link.title);
+      return range !== undefined && errorInfo.num >= range.start && errorInfo.num <= range.end;
+    });
+
+    for (const candidate of rangeCandidates.slice(0, 2)) {
+      const page = await fetchOfficialText(candidate.url, 'page', config, callerSignal, deps);
+      const section = extractOracleErrorSection(page.body, errorInfo.code);
+      if (section) {
+        return truncateFinalOutput(
+          [
+            `来源: ${page.url}${page.fromCache ? ' (cache)' : ''}`,
+            `手册: oracle ${oracleVer} / ${book}`,
+            `命中错误码: ${errorInfo.code}`,
+            '',
+            section,
+          ].join('\n'),
+        );
+      }
+    }
+  }
+
+  const scored = links
+    .filter((link) => !/\/(toc\.htm|index\.html?)$/i.test(link.url))
+    .map((link) => ({
+      link,
+      score: scoreTextMatch(link.title, params.query) + Math.floor(scoreTextMatch(link.url, params.query) / 2),
+    }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) {
+    return formatFallback(params, `Oracle ${oracleVer}/${book} 目录中未命中相关章节`, toc.url);
+  }
+
+  const top = scored.slice(0, 2);
+  const perDocBudget = top.length === 2 ? Math.floor(MAX_SECTION_CHARS / 2) : MAX_SECTION_CHARS;
+  const blocks: string[] = [];
+
+  for (const item of top) {
+    try {
+      const page = await fetchOfficialText(item.link.url, 'page', config, callerSignal, deps);
+      const md = formatContentToMarkdown(page, 'oracle');
+      const slice =
+        book === 'errmg' && errorInfo
+          ? extractOracleErrorSection(md, errorInfo.code) ?? sliceMarkdownByQuery(md, params.query, perDocBudget)
+          : sliceMarkdownByQuery(md, params.query, perDocBudget);
+      blocks.push(
+        [
+          `### ${item.link.title}`,
+          `来源: ${page.url}${page.fromCache ? ' (cache)' : ''}`,
+          '',
+          slice,
+        ].join('\n'),
+      );
+    } catch (err) {
+      if (isCallerAbortError(err, callerSignal)) throw err;
+    }
+  }
+
+  if (blocks.length === 0) {
+    return formatFallback(params, `Oracle ${oracleVer}/${book} 候选页面抓取失败`, toc.url);
+  }
+
+  return truncateFinalOutput([`手册: oracle ${oracleVer} / ${book}`, '', blocks.join('\n\n---\n\n')].join('\n'));
+}
+
+async function lookupPostgres(
+  params: LookupParams,
+  version: string,
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+): Promise<string> {
+  const major = normalizeMajorVersion(version);
+  const searchUrl = `https://www.postgresql.org/search/?u=%2Fdocs%2F${encodeURIComponent(major)}%2F&q=${encodeURIComponent(params.query)}`;
+  const searchPage = await fetchOfficialText(searchUrl, 'page', config, callerSignal, deps);
+  const links = extractLinks(searchPage.body, searchPage.url, config.allowedDomains);
+  const docLinks = links
+    .filter((l) => l.url.includes(`/docs/${major}/`) && !l.url.includes('/search/'))
+    .map((l) => ({
+      link: l,
+      score: scoreTextMatch(l.title, params.query) + Math.floor(scoreTextMatch(l.url, params.query) / 2),
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  if (docLinks.length === 0) {
+    return formatFallback(params, `PostgreSQL ${major} 站内搜索未返回文档链接`, searchUrl);
+  }
+
+  const top = docLinks.slice(0, 2);
+  const perDocBudget = top.length === 2 ? Math.floor(MAX_SECTION_CHARS / 2) : MAX_SECTION_CHARS;
+  const blocks: string[] = [];
+
+  for (const item of top) {
+    try {
+      const page = await fetchOfficialText(item.link.url, 'page', config, callerSignal, deps);
+      const md = formatContentToMarkdown(page, 'postgres');
+      const slice = sliceMarkdownByQuery(md, params.query, perDocBudget);
+      blocks.push(
+        [
+          `### ${item.link.title}`,
+          `来源: ${page.url}${page.fromCache ? ' (cache)' : ''}`,
+          '',
+          slice,
+        ].join('\n'),
+      );
+    } catch (err) {
+      if (isCallerAbortError(err, callerSignal)) throw err;
+    }
+  }
+
+  if (blocks.length === 0) {
+    return formatFallback(params, `PostgreSQL ${major} 候选页面抓取失败`, searchUrl);
+  }
+
+  return truncateFinalOutput([`文档: postgresql ${major}`, '', blocks.join('\n\n---\n\n')].join('\n'));
+}
+
+async function lookupMysql(
+  params: LookupParams,
+  version: string,
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+): Promise<string> {
+  const searchUrl = `https://dev.mysql.com/doc/search/?q=${encodeURIComponent(params.query)}&d=201`;
+  const searchPage = await fetchOfficialText(searchUrl, 'page', config, callerSignal, deps);
+  const links = extractLinks(searchPage.body, searchPage.url, config.allowedDomains);
+  const verPrefix = `/doc/refman/${version}/en/`;
+
+  const candidates = links
+    .filter((l) => l.url.includes('/doc/refman/') && !l.url.includes('/doc/search/'))
+    .map((l) => {
+      let score = scoreTextMatch(l.title, params.query) + Math.floor(scoreTextMatch(l.url, params.query) / 2);
+      if (l.url.includes(verPrefix)) score += 15;
+      return { link: l, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  if (candidates.length === 0) {
+    return formatFallback(params, `MySQL ${version} 站内搜索未返回手册链接`, searchUrl);
+  }
+
+  const top = candidates.slice(0, 2);
+  const perDocBudget = top.length === 2 ? Math.floor(MAX_SECTION_CHARS / 2) : MAX_SECTION_CHARS;
+  const blocks: string[] = [];
+
+  for (const item of top) {
+    try {
+      const page = await fetchOfficialText(item.link.url, 'page', config, callerSignal, deps);
+      const md = formatContentToMarkdown(page, 'mysql');
+      const slice = sliceMarkdownByQuery(md, params.query, perDocBudget);
+      blocks.push(
+        [
+          `### ${item.link.title}`,
+          `来源: ${page.url}${page.fromCache ? ' (cache)' : ''}`,
+          '',
+          slice,
+        ].join('\n'),
+      );
+    } catch (err) {
+      if (isCallerAbortError(err, callerSignal)) throw err;
+    }
+  }
+
+  if (blocks.length === 0) {
+    return formatFallback(params, `MySQL ${version} 候选页面抓取失败`, searchUrl);
+  }
+
+  return truncateFinalOutput([`文档: mysql ${version}`, '', blocks.join('\n\n---\n\n')].join('\n'));
+}
+
+async function lookupMariaDb(
+  params: LookupParams,
+  version: string,
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+): Promise<string> {
+  const llmsUrl = 'https://mariadb.com/docs/server/llms.txt';
+  const indexPage = await fetchOfficialText(llmsUrl, 'index', config, callerSignal, deps);
+  const entries = parseMariaDbLlmsTxt(indexPage.body, config.allowedDomains);
+
+  const scored = entries
+    .map((entry) => ({
+      entry,
+      score:
+        scoreTextMatch(entry.title, params.query) * 2 +
+        scoreTextMatch(entry.description, params.query) +
+        Math.floor(scoreTextMatch(entry.url, params.query) / 2),
+    }))
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) {
+    return formatFallback(params, `MariaDB llms.txt 索引中未命中 "${params.query}"`, llmsUrl);
+  }
+
+  const top = scored.slice(0, 2);
+  const perDocBudget = top.length === 2 ? Math.floor(MAX_SECTION_CHARS / 2) : MAX_SECTION_CHARS;
+  const blocks: string[] = [];
+
+  for (const item of top) {
+    try {
+      const page = await fetchOfficialText(item.entry.url, 'page', config, callerSignal, deps);
+      const md = formatContentToMarkdown(page, 'mariadb');
+      const slice = sliceMarkdownByQuery(md, params.query, perDocBudget);
+      blocks.push(
+        [
+          `### ${item.entry.title}`,
+          `来源: ${page.url}${page.fromCache ? ' (cache)' : ''}`,
+          '',
+          slice,
+        ].join('\n'),
+      );
+    } catch (err) {
+      if (isCallerAbortError(err, callerSignal)) throw err;
+    }
+  }
+
+  if (blocks.length === 0) {
+    return formatFallback(params, `MariaDB 候选页面抓取失败`, llmsUrl);
+  }
+
+  return truncateFinalOutput([`文档: mariadb ${version}`, '', blocks.join('\n\n---\n\n')].join('\n'));
+}
+
+export async function lookupOfficialDocs(
+  params: LookupParams,
+  config: Config,
+  callerSignal?: AbortSignal,
+  deps: FetcherDeps = {},
+): Promise<string> {
+  const defaultVersions: Record<DbEngine, string> = {
+    oracle: config.defaultOracleVersion,
+    mysql: config.defaultMysqlVersion,
+    mariadb: config.defaultMariadbVersion,
+    postgres: config.defaultPostgresVersion,
+  };
+  const version = (params.version?.trim() || defaultVersions[params.engine]).trim();
+  const normalizedParams: LookupParams = { ...params, version };
+
+  try {
+    if (normalizedParams.directUrl) {
+      const validated = validateOfficialUrl(normalizedParams.directUrl, config.allowedDomains);
+      const page = await fetchOfficialText(validated.href, 'page', config, callerSignal, deps);
+      const md = formatContentToMarkdown(page, normalizedParams.engine);
+      const errorInfo =
+        normalizedParams.engine === 'oracle' ? parseOracleErrorCode(normalizedParams.query) : undefined;
+      const body = errorInfo
+        ? extractOracleErrorSection(md, errorInfo.code) ?? sliceMarkdownByQuery(md, normalizedParams.query)
+        : sliceMarkdownByQuery(md, normalizedParams.query);
+      return truncateFinalOutput(
+        [
+          `来源: ${page.url}${page.fromCache ? ' (cache)' : ''}`,
+          `引擎: ${normalizedParams.engine} ${version}`,
+          '',
+          body,
+        ].join('\n'),
+      );
+    }
+
+    switch (normalizedParams.engine) {
+      case 'oracle':
+        return await lookupOracle(normalizedParams, version, config, callerSignal, deps);
+      case 'postgres':
+        return await lookupPostgres(normalizedParams, version, config, callerSignal, deps);
+      case 'mysql':
+        return await lookupMysql(normalizedParams, version, config, callerSignal, deps);
+      case 'mariadb':
+        return await lookupMariaDb(normalizedParams, version, config, callerSignal, deps);
+    }
+  } catch (err) {
+    if (isCallerAbortError(err, callerSignal)) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    return formatFallback(normalizedParams, reason, normalizedParams.directUrl);
+  }
+}

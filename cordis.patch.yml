@@ -1,0 +1,26 @@
+- insert:
+    # 1. 官方文档定向查证工具插件
+    - id: db-advisor
+      name: dsh-plugin-db-advisor
+      config:
+        defaultOracleVersion: "19"
+        defaultMysqlVersion: "8.0"
+        defaultMariadbVersion: "11.4"
+        defaultPostgresVersion: "16"
+        timeoutMs: 12000
+        cacheDir: "~/.cache/dsh-plugin-db-advisor"
+        indexTtlHours: 168
+        pageTtlHours: 48
+        allowedDomains:
+          - docs.oracle.com
+          - dev.mysql.com
+          - mariadb.com
+          - www.postgresql.org
+
+    # 2. 隔离的官方 skill-filesystem 实例，自动扫描本包 skills/ 目录
+    - id: db-advisor-skills
+      name: "@deepseek-ai/dsh-skill-filesystem"
+      config:
+        providerName: db-advisor
+        includeDefaultRoots: false
+        bundledSkillDir: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-plugin-db-advisor/package.json')), 'skills')

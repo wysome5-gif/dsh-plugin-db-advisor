@@ -1,0 +1,33 @@
+import { type Config, type DbEngine, type OracleBook } from './config.js';
+export declare const MAX_RESPONSE_BYTES: number;
+export declare const MAX_REDIRECTS = 5;
+export declare const MAX_OUTPUT_CHARS = 5600;
+export interface LookupParams {
+    engine: DbEngine;
+    query: string;
+    version?: string;
+    book?: OracleBook;
+    directUrl?: string;
+}
+export interface DnsAddress {
+    address: string;
+    family: number;
+}
+export interface FetcherDeps {
+    fetchImpl?: typeof fetch;
+    dnsLookup?: (hostname: string) => Promise<DnsAddress[]>;
+    now?: () => number;
+}
+interface MariaDbDocEntry {
+    title: string;
+    url: string;
+    description: string;
+}
+export declare function isPrivateOrReservedIp(ip: string): boolean;
+export declare function validateOfficialUrl(rawUrl: string, allowedDomains: readonly string[]): URL;
+export declare function scoreTextMatch(text: string, query: string): number;
+export declare function sliceMarkdownByQuery(markdown: string, query: string, maxChars?: number): string;
+export declare function extractOracleErrorSection(htmlOrText: string, errorCode: string): string | undefined;
+export declare function parseMariaDbLlmsTxt(content: string, allowedDomains: readonly string[]): MariaDbDocEntry[];
+export declare function lookupOfficialDocs(params: LookupParams, config: Config, callerSignal?: AbortSignal, deps?: FetcherDeps): Promise<string>;
+export {};

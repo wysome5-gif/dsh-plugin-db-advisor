@@ -1,0 +1,509 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+import {
+  apply,
+  name as pluginName,
+  inject as pluginInject,
+  resolveConfig,
+  lookupOfficialDocs,
+} from '../lib/index.js';
+import {
+  MAX_OUTPUT_CHARS,
+  MAX_RESPONSE_BYTES,
+  validateOfficialUrl,
+  isPrivateOrReservedIp,
+  extractOracleErrorSection,
+  parseMariaDbLlmsTxt,
+  sliceMarkdownByQuery,
+} from '../lib/fetcher.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+const EXPECTED_SKILLS = [
+  'oracle-official-lookup',
+  'oracle-index-maintenance',
+  'oracle-diag-file-cleanup',
+  'oracle-rac-cluster-triage',
+  'oracle-rac-gc-asm-triage',
+  'mysql-stuck-statement-triage',
+  'mysql-admin-password-recovery',
+  'postgres-lock-and-stuck-triage',
+  'postgres-vacuum-bloat-wraparound',
+  'postgres-wal-disk-cleanup',
+  'postgres-admin-auth-recovery',
+];
+
+const DEGRADATION_CLAUSE =
+  '若 `db_official_doc_lookup` 返回超时、404 或未命中目标段落，须在回复开头如实注明「未能实时拉取官方文档原文，以下基于对应版本通行规范给出，执行前请本地复核」，严禁伪造官方链接或原文措辞。';
+
+function makeTempConfig(cacheDir, overrides = {}) {
+  return resolveConfig({
+    cacheDir,
+    timeoutMs: 3000,
+    ...overrides,
+  });
+}
+
+function publicDns() {
+  return async () => [{ address: '203.0.113.10', family: 4 }];
+}
+
+function htmlResponse(body, url, status = 200, extraHeaders = {}) {
+  return new Response(body, {
+    status,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      ...extraHeaders,
+    },
+  });
+}
+
+test('resolveConfig provides defaults and validates invalid fields', () => {
+  const cfg = resolveConfig();
+  assert.equal(cfg.defaultOracleVersion, '19');
+  assert.equal(cfg.defaultMysqlVersion, '8.0');
+  assert.equal(cfg.defaultMariadbVersion, '11.4');
+  assert.equal(cfg.defaultPostgresVersion, '16');
+  assert.equal(cfg.timeoutMs, 12000);
+  assert.equal(cfg.indexTtlHours, 168);
+  assert.equal(cfg.pageTtlHours, 48);
+  assert.deepEqual(cfg.allowedDomains, [
+    'docs.oracle.com',
+    'dev.mysql.com',
+    'mariadb.com',
+    'www.postgresql.org',
+  ]);
+
+  assert.throws(() => resolveConfig({ timeoutMs: 0 }));
+  assert.throws(() => resolveConfig({ indexTtlHours: -1 }));
+  assert.throws(() => resolveConfig({ allowedDomains: [] }));
+  assert.throws(() => resolveConfig({ allowedDomains: ['*.oracle.com'] }));
+  assert.throws(() => resolveConfig({ allowedDomains: ['https://docs.oracle.com'] }));
+});
+
+test('SSRF and whitelist URL validation blocks unsafe targets', () => {
+  const domains = resolveConfig().allowedDomains;
+
+  // Allowed official URLs
+  assert.equal(
+    validateOfficialUrl('https://docs.oracle.com/en/database/oracle/oracle-database/19/errmg/toc.htm', domains).hostname,
+    'docs.oracle.com',
+  );
+  assert.equal(
+    validateOfficialUrl('https://www.postgresql.org/docs/16/explicit-locking.html', domains).hostname,
+    'www.postgresql.org',
+  );
+
+  // Blocked schemes, credentials, domains, IP literals, localhost
+  assert.throws(() => validateOfficialUrl('http://docs.oracle.com/foo', domains));
+  assert.throws(() => validateOfficialUrl('file:///etc/passwd', domains));
+  assert.throws(() => validateOfficialUrl('https://user:pass@docs.oracle.com/foo', domains));
+  assert.throws(() => validateOfficialUrl('https://evil.example.com/doc', domains));
+  assert.throws(() => validateOfficialUrl('https://localhost/doc', domains));
+  assert.throws(() => validateOfficialUrl('https://127.0.0.1/doc', domains));
+  assert.throws(() => validateOfficialUrl('https://[::1]/doc', domains));
+  assert.throws(() => validateOfficialUrl('https://internal.local/doc', domains));
+
+  // IP range checks
+  for (const blocked of [
+    '127.0.0.1',
+    '10.0.0.5',
+    '172.16.0.1',
+    '172.31.255.254',
+    '192.168.1.1',
+    '169.254.169.254',
+    '0.0.0.0',
+    '100.64.0.1',
+    '224.0.0.1',
+    '::1',
+    '::',
+    'fc00::1',
+    'fd12:3456::1',
+    'fe80::1',
+    'ff02::1',
+    '::ffff:127.0.0.1',
+    '::ffff:10.0.0.1',
+  ]) {
+    assert.equal(isPrivateOrReservedIp(blocked), true, `Expected ${blocked} to be blocked`);
+  }
+  for (const allowed of ['93.184.216.34', '203.0.113.10', '2606:2800:220:1:248:1893:25c8:1946']) {
+    assert.equal(isPrivateOrReservedIp(allowed), false, `Expected ${allowed} to be allowed`);
+  }
+});
+
+test('fetcher blocks redirects to non-whitelisted hosts and oversized bodies', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'db-advisor-ssrf-'));
+  try {
+    const config = makeTempConfig(tmpDir);
+
+    const redirectOut = await lookupOfficialDocs(
+      {
+        engine: 'postgres',
+        query: 'locking',
+        directUrl: 'https://www.postgresql.org/docs/16/redirect-test.html',
+      },
+      config,
+      undefined,
+      {
+        dnsLookup: publicDns(),
+        fetchImpl: async () =>
+          new Response('', {
+            status: 302,
+            headers: { location: 'https://evil.example.com/steal' },
+          }),
+      },
+    );
+    assert.match(redirectOut, /未能实时获取/);
+    assert.match(redirectOut, /Blocked non-whitelisted domain/);
+
+    const privateDnsOut = await lookupOfficialDocs(
+      {
+        engine: 'postgres',
+        query: 'locking',
+        directUrl: 'https://www.postgresql.org/docs/16/private-ip.html',
+      },
+      config,
+      undefined,
+      {
+        dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+        fetchImpl: async () => {
+          throw new Error('Should not have called fetch');
+        },
+      },
+    );
+    assert.match(privateDnsOut, /Blocked SSRF target IP/);
+
+    const bigOut = await lookupOfficialDocs(
+      {
+        engine: 'postgres',
+        query: 'locking',
+        directUrl: 'https://www.postgresql.org/docs/16/huge.html',
+      },
+      config,
+      undefined,
+      {
+        dnsLookup: publicDns(),
+        fetchImpl: async () =>
+          new Response('x'.repeat(MAX_RESPONSE_BYTES + 1024), {
+            status: 200,
+            headers: { 'content-type': 'text/plain' },
+          }),
+      },
+    );
+    assert.match(bigOut, /exceeds maximum allowed size/i);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('two-level disk cache honors index and page TTLs', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'db-advisor-cache-'));
+  try {
+    let nowMs = 1_700_000_000_000;
+    let calls = 0;
+    const config = makeTempConfig(tmpDir, { indexTtlHours: 168, pageTtlHours: 48 });
+
+    const deps = {
+      now: () => nowMs,
+      dnsLookup: publicDns(),
+      fetchImpl: async (url) => {
+        calls += 1;
+        if (url.endsWith('llms.txt')) {
+          return new Response(
+            '- [Metadata Locks](https://mariadb.com/docs/server/reference/locks.md): MDL troubleshooting guide\n',
+            { status: 200, headers: { 'content-type': 'text/plain' } },
+          );
+        }
+        return new Response('# Metadata Locks\nUse information_schema.metadata_lock_info.', {
+          status: 200,
+          headers: { 'content-type': 'text/markdown' },
+        });
+      },
+    };
+
+    const first = await lookupOfficialDocs({ engine: 'mariadb', query: 'metadata locks' }, config, undefined, deps);
+    assert.equal(calls, 2);
+    assert.match(first, /metadata_lock_info/);
+
+    // Verify both cache tiers were created on disk
+    const indexFiles = await fs.readdir(path.join(tmpDir, 'index'));
+    const pageFiles = await fs.readdir(path.join(tmpDir, 'page'));
+    assert.equal(indexFiles.length, 1);
+    assert.equal(pageFiles.length, 1);
+
+    // Within both TTLs -> 0 new fetches
+    const second = await lookupOfficialDocs({ engine: 'mariadb', query: 'metadata locks' }, config, undefined, deps);
+    assert.equal(calls, 2);
+    assert.match(second, /\(cache\)/);
+
+    // Advance 49h: page expired, index still fresh -> 1 fetch
+    nowMs += 49 * 3_600_000;
+    await lookupOfficialDocs({ engine: 'mariadb', query: 'metadata locks' }, config, undefined, deps);
+    assert.equal(calls, 3);
+
+    // Advance past 168h index TTL -> 2 fetches
+    nowMs += 130 * 3_600_000;
+    await lookupOfficialDocs({ engine: 'mariadb', query: 'metadata locks' }, config, undefined, deps);
+    assert.equal(calls, 5);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Oracle errmg range lookup slices exact Cause and Action', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'db-advisor-oracle-'));
+  try {
+    const tocHtml = `
+      <html><body>
+        <a href="ORA-08000.html">ORA-08000 to ORA-08999</a>
+        <a href="ORA-01000.html">ORA-01000 to ORA-01999</a>
+      </body></html>
+    `;
+    const rangeHtml = `
+      <html><body><article>
+        <h2>ORA-08103: object no longer exists</h2>
+        <p><strong>Cause:</strong> The object has been deleted by another user.</p>
+        <p><strong>Action:</strong> Remove references to the object.</p>
+        <h2>ORA-08104: this index object is being online built or rebuilt</h2>
+        <p><strong>Cause:</strong> The index is being created or rebuilt or waited for recovering from the online (re)build.</p>
+        <p><strong>Action:</strong> Wait or clean with DBMS_REPAIR.ONLINE_INDEX_CLEAN.</p>
+        <h2>ORA-08105: Oracle event to turn off SMON cleanup</h2>
+        <p><strong>Cause:</strong> Internal event.</p>
+      </article></body></html>
+    `;
+    const sliced = extractOracleErrorSection(rangeHtml, 'ORA-08104');
+    assert.ok(sliced);
+    assert.match(sliced, /ORA-08104/);
+    assert.match(sliced, /DBMS_REPAIR\.ONLINE_INDEX_CLEAN/);
+    assert.doesNotMatch(sliced, /ORA-08105/);
+
+    const config = makeTempConfig(tmpDir);
+    const out = await lookupOfficialDocs(
+      { engine: 'oracle', query: 'ORA-08104', book: 'errmg', version: '19c' },
+      config,
+      undefined,
+      {
+        dnsLookup: publicDns(),
+        fetchImpl: async (url) => {
+          if (url.endsWith('/toc.htm')) return htmlResponse(tocHtml, url);
+          if (url.endsWith('/ORA-08000.html')) return htmlResponse(rangeHtml, url);
+          return new Response('Not found', { status: 404 });
+        },
+      },
+    );
+    assert.match(out, /命中错误码: ORA-08104/);
+    assert.match(out, /DBMS_REPAIR\.ONLINE_INDEX_CLEAN/);
+    assert.match(out, /https:\/\/docs\.oracle\.com\/en\/database\/oracle\/oracle-database\/19\/errmg\/ORA-08000\.html/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Oracle sqlrf TOC scoring, Postgres #docContent, MySQL refman preference, MariaDB llms.txt', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'db-advisor-engines-'));
+  try {
+    const config = makeTempConfig(tmpDir);
+    const deps = {
+      dnsLookup: publicDns(),
+      fetchImpl: async (url) => {
+        if (url.includes('/sqlrf/toc.htm')) {
+          return htmlResponse(
+            '<a href="ALTER-INDEX.html">ALTER INDEX REBUILD ONLINE</a><a href="SELECT.html">SELECT Statement</a>',
+            url,
+          );
+        }
+        if (url.endsWith('/ALTER-INDEX.html')) {
+          return htmlResponse(
+            '<article><h1>ALTER INDEX</h1><p>Use REBUILD ONLINE PARALLEL carefully and reset with NOPARALLEL.</p></article>',
+            url,
+          );
+        }
+        if (url.startsWith('https://www.postgresql.org/search/')) {
+          return htmlResponse(
+            '<div class="search-results"><a href="/docs/16/explicit-locking.html">Explicit Locking</a><a href="/docs/15/old.html">Old</a></div>',
+            url,
+          );
+        }
+        if (url === 'https://www.postgresql.org/docs/16/explicit-locking.html') {
+          return htmlResponse(
+            '<div id="docVersions">Old Versions</div><aside>Side</aside><div id="docContent"><h1>Explicit Locking</h1><p>AccessExclusiveLock conflicts with locks of all modes.</p></div>',
+            url,
+          );
+        }
+        if (url.startsWith('https://dev.mysql.com/doc/search/')) {
+          return htmlResponse(
+            '<a href="/doc/refman/5.7/en/metadata-locking.html">Metadata Locking 5.7</a><a href="/doc/refman/8.0/en/metadata-locking.html">Metadata Locking 8.0</a>',
+            url,
+          );
+        }
+        if (url === 'https://dev.mysql.com/doc/refman/8.0/en/metadata-locking.html') {
+          return htmlResponse(
+            '<main><div class="section"><h1>Metadata Locking</h1><p>MySQL 8.0 uses performance_schema.metadata_locks.</p></div></main>',
+            url,
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    };
+
+    const oracleOut = await lookupOfficialDocs(
+      { engine: 'oracle', query: 'ALTER INDEX REBUILD ONLINE', book: 'sqlrf' },
+      config,
+      undefined,
+      deps,
+    );
+    assert.match(oracleOut, /NOPARALLEL/);
+
+    const pgOut = await lookupOfficialDocs(
+      { engine: 'postgres', query: 'AccessExclusiveLock', version: '16.4' },
+      config,
+      undefined,
+      deps,
+    );
+    assert.match(pgOut, /conflicts with locks of all modes/);
+    assert.doesNotMatch(pgOut, /Old Versions/);
+
+    const mysqlOut = await lookupOfficialDocs(
+      { engine: 'mysql', query: 'metadata locking', version: '8.0' },
+      config,
+      undefined,
+      deps,
+    );
+    assert.match(mysqlOut, /\/doc\/refman\/8\.0\/en\/metadata-locking\.html/);
+    assert.match(mysqlOut, /performance_schema\.metadata_locks/);
+
+    const entries = parseMariaDbLlmsTxt(
+      '- [Ok](https://mariadb.com/docs/server/ok.md): valid\n- [Bad](https://evil.example/bad.md): drop\n',
+      config.allowedDomains,
+    );
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].title, 'Ok');
+
+    // Long markdown slicing stays bounded
+    const longMd = '# Intro\n' + 'filler '.repeat(1200) + '\n# Target\nAccessExclusiveLock detail here.';
+    const sliced = sliceMarkdownByQuery(longMd, 'AccessExclusiveLock', 600);
+    assert.ok(sliced.length <= 650);
+    assert.match(sliced, /AccessExclusiveLock detail here/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('apply registers compliant db_official_doc_lookup tool contract', async () => {
+  assert.equal(pluginName, 'db-advisor');
+  assert.deepEqual([...pluginInject], ['tools']);
+
+  let registered;
+  let effectRegistered = false;
+  const mockCtx = {
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    tools: {
+      register(def) {
+        registered = def;
+        return () => {};
+      },
+    },
+    effect() {
+      effectRegistered = true;
+      return async () => {};
+    },
+  };
+
+  await apply(mockCtx, { timeoutMs: 5000 });
+  assert.ok(registered);
+  assert.equal(effectRegistered, true);
+  assert.equal(registered.name, 'db_official_doc_lookup');
+  assert.equal(registered.host, 'independent');
+  assert.equal(registered.timeoutMs, 15000);
+  assert.equal(registered.isConcurrencySafe({}), true);
+  assert.equal(registered.parameters.type, 'object');
+  assert.deepEqual(registered.parameters.required, ['engine', 'query']);
+  assert.deepEqual(registered.output.schema, { type: 'string' });
+  assert.deepEqual(registered.output.render({}, 'hello'), [{ type: 'text', text: 'hello' }]);
+
+  const controller = new AbortController();
+  await assert.rejects(
+    () => registered.execute({ engine: 'sqlite', query: 'foo' }, { signal: controller.signal }),
+    /engine/,
+  );
+  await assert.rejects(
+    () => registered.execute({ engine: 'oracle', query: '   ' }, { signal: controller.signal }),
+    /query/,
+  );
+  await assert.rejects(
+    () =>
+      registered.execute(
+        { engine: 'oracle', query: 'ORA-00942', book: 'invalid' },
+        { signal: controller.signal },
+      ),
+    /book/,
+  );
+
+  assert.ok(MAX_OUTPUT_CHARS >= 4000 && MAX_OUTPUT_CHARS <= 6000);
+});
+
+test('all 11 skills exist flat with valid frontmatter, safety tags, and degradation notice', async () => {
+  const skillsDir = path.join(ROOT, 'skills');
+  const entries = await fs.readdir(skillsDir, { withFileTypes: true });
+  const dirNames = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
+  assert.deepEqual(dirNames, [...EXPECTED_SKILLS].sort());
+
+  for (const dirName of dirNames) {
+    assert.match(dirName, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    const fullDir = path.join(skillsDir, dirName);
+    const children = await fs.readdir(fullDir, { withFileTypes: true });
+    // Enforce flat skill layout (no nested subdirectories holding hidden SKILL.md)
+    assert.equal(
+      children.some((c) => c.isDirectory()),
+      false,
+      `${dirName} must not contain nested subdirectories`,
+    );
+
+    const skillPath = path.join(fullDir, 'SKILL.md');
+    const content = await fs.readFile(skillPath, 'utf8');
+    const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+    assert.ok(fmMatch, `${dirName}/SKILL.md missing YAML frontmatter`);
+
+    const fm = fmMatch[1];
+    const nameMatch = fm.match(/^name:\s*(.+)$/m);
+    const descMatch = fm.match(/^description:\s*"([^"]+)"$/m);
+    assert.ok(nameMatch, `${dirName}/SKILL.md missing frontmatter name`);
+    assert.ok(descMatch, `${dirName}/SKILL.md description must be double-quoted single line`);
+    assert.equal(nameMatch[1].trim(), dirName, `${dirName}/SKILL.md name must match folder`);
+    assert.ok(descMatch[1].length <= 500, `${dirName}/SKILL.md description exceeds 500 chars`);
+
+    assert.match(content, /db_official_doc_lookup/, `${dirName} must invoke db_official_doc_lookup`);
+    assert.match(content, /\[只读\]/, `${dirName} missing [只读] label`);
+    assert.match(content, /\[变更\]/, `${dirName} missing [变更] label`);
+    assert.match(content, /\[高危\]/, `${dirName} missing [高危] label`);
+    assert.ok(
+      content.includes(DEGRADATION_CLAUSE),
+      `${dirName} missing verbatim degradation clause`,
+    );
+  }
+});
+
+test('package.json exports ./package.json and cordis.patch.yml references both entries', async () => {
+  const req = createRequire(import.meta.url);
+  const resolvedPkgPath = req.resolve('dsh-plugin-db-advisor/package.json', { paths: [ROOT] });
+  assert.equal(resolvedPkgPath, path.join(ROOT, 'package.json'));
+
+  const pkg = JSON.parse(await fs.readFile(resolvedPkgPath, 'utf8'));
+  assert.equal(pkg.exports['./package.json'], './package.json');
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+
+  const patch = await fs.readFile(path.join(ROOT, 'cordis.patch.yml'), 'utf8');
+  assert.match(patch, /id:\s*db-advisor/);
+  assert.match(patch, /id:\s*db-advisor-skills/);
+  assert.match(patch, /@deepseek-ai\/dsh-skill-filesystem/);
+  assert.match(patch, /providerName:\s*db-advisor/);
+  assert.match(patch, /includeDefaultRoots:\s*false/);
+  assert.match(patch, /dsh-plugin-db-advisor\/package\.json/);
+});
