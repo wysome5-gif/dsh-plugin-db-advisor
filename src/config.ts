@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-export type DbEngine = 'oracle' | 'mysql' | 'mariadb' | 'postgres';
+export type DbEngine = 'oracle' | 'mysql' | 'mariadb' | 'postgres' | 'vastbase';
 
 export type IpFamily = 'auto' | 'ipv4' | 'ipv6';
 
@@ -21,11 +21,16 @@ export type OracleBook =
   | 'racad'
   | 'ostmg';
 
+export type VastbaseBook = 'vastbaseg100' | 'exbase';
+
+export type DocBook = OracleBook | VastbaseBook;
+
 export const SUPPORTED_ENGINES: readonly DbEngine[] = Object.freeze([
   'oracle',
   'mysql',
   'mariadb',
   'postgres',
+  'vastbase',
 ]);
 
 export const ORACLE_BOOKS: readonly OracleBook[] = Object.freeze([
@@ -39,11 +44,22 @@ export const ORACLE_BOOKS: readonly OracleBook[] = Object.freeze([
   'ostmg',
 ]);
 
+export const VASTBASE_BOOKS: readonly VastbaseBook[] = Object.freeze([
+  'vastbaseg100',
+  'exbase',
+]);
+
+export const DOC_BOOKS: readonly DocBook[] = Object.freeze([
+  ...ORACLE_BOOKS,
+  ...VASTBASE_BOOKS,
+]);
+
 export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = Object.freeze([
   'docs.oracle.com',
   'dev.mysql.com',
   'mariadb.com',
   'www.postgresql.org',
+  'docs.vastdata.com.cn',
 ]);
 
 export interface Config {
@@ -51,6 +67,8 @@ export interface Config {
   defaultMysqlVersion: string;
   defaultMariadbVersion: string;
   defaultPostgresVersion: string;
+  defaultVastbaseVersion: string;
+  defaultExbaseVersion: string;
   timeoutMs: number;
   cacheDir: string;
   indexTtlHours: number;
@@ -128,6 +146,8 @@ export function resolveConfig(raw: PartialConfig = {}): Config {
     defaultMysqlVersion: normalizeString('defaultMysqlVersion', raw.defaultMysqlVersion, '8.0'),
     defaultMariadbVersion: normalizeString('defaultMariadbVersion', raw.defaultMariadbVersion, '11.4'),
     defaultPostgresVersion: normalizeString('defaultPostgresVersion', raw.defaultPostgresVersion, '16'),
+    defaultVastbaseVersion: normalizeString('defaultVastbaseVersion', raw.defaultVastbaseVersion, 'V2.2.15'),
+    defaultExbaseVersion: normalizeString('defaultExbaseVersion', raw.defaultExbaseVersion, 'V4.12'),
     timeoutMs: assertPositiveFinite('timeoutMs', raw.timeoutMs, 12000),
     cacheDir: normalizeString('cacheDir', raw.cacheDir, '~/.cache/dsh-plugin-db-advisor'),
     indexTtlHours: assertPositiveFinite('indexTtlHours', raw.indexTtlHours, 168),

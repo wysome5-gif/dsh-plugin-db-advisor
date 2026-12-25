@@ -18,3 +18,4 @@ export declare function decodeHtmlEntities(input: string): string;
 export declare function parseHtml(html: string): HtmlElementNode;
 export declare function renderHtmlToMarkdown(html: string, engine: DbEngine): string;
 export declare function extractHtmlLinks(html: string): ExtractedLink[];
+export declare function renderVastdataDocJson(jsonText: string): string;

@@ -20,6 +20,7 @@ import {
   decodeHtmlEntities,
   extractHtmlLinks,
   renderHtmlToMarkdown,
+  renderVastdataDocJson,
 } from '../lib/html.js';
 import {
   MAX_OUTPUT_CHARS,
@@ -30,6 +31,8 @@ import {
   extractOracleErrorSection,
   parseMariaDbLlmsTxt,
   sliceMarkdownByQuery,
+  normalizeVastbaseVersion,
+  resolveVastdataProduct,
 } from '../lib/fetcher.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +50,7 @@ const EXPECTED_SKILLS = [
   'postgres-vacuum-bloat-wraparound',
   'postgres-wal-disk-cleanup',
   'postgres-admin-auth-recovery',
+  'vastbase-exbase-triage',
 ];
 
 const DEGRADATION_CLAUSE =
@@ -80,6 +84,8 @@ test('resolveConfig provides defaults and validates invalid fields', () => {
   assert.equal(cfg.defaultMysqlVersion, '8.0');
   assert.equal(cfg.defaultMariadbVersion, '11.4');
   assert.equal(cfg.defaultPostgresVersion, '16');
+  assert.equal(cfg.defaultVastbaseVersion, 'V2.2.15');
+  assert.equal(cfg.defaultExbaseVersion, 'V4.12');
   assert.equal(cfg.timeoutMs, 12000);
   assert.equal(cfg.indexTtlHours, 168);
   assert.equal(cfg.pageTtlHours, 48);
@@ -93,6 +99,7 @@ test('resolveConfig provides defaults and validates invalid fields', () => {
     'dev.mysql.com',
     'mariadb.com',
     'www.postgresql.org',
+    'docs.vastdata.com.cn',
   ]);
 
   assert.throws(() => resolveConfig({ timeoutMs: 0 }));
@@ -653,6 +660,238 @@ test('zero-dependency html parser converts headings, code blocks, tables, lists,
   ]);
 });
 
+test('Vastbase G100 and exBase lookup, ProseMirror JSON renderer, directUrl rewrite, and CJK slicing', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'db-advisor-vastbase-'));
+  try {
+    const config = makeTempConfig(tmpDir);
+    assert.equal(normalizeVastbaseVersion('2.2.15'), 'V2.2.15');
+    assert.equal(normalizeVastbaseVersion('v4.12'), 'V4.12');
+    assert.deepEqual(resolveVastdataProduct({ engine: 'vastbase', query: 'vb_ctl' }, config), {
+      productCode: 'VastbaseG100',
+      version: 'V2.2.15',
+    });
+    assert.deepEqual(
+      resolveVastdataProduct({ engine: 'vastbase', query: 'SSL认证', book: 'exbase' }, config),
+      { productCode: 'exBase', version: 'V4.12' },
+    );
+    assert.deepEqual(
+      resolveVastdataProduct({ engine: 'vastbase', query: 'dts-nodemgr 启动失败' }, config),
+      { productCode: 'exBase', version: 'V4.12' },
+    );
+
+    const sampleDocJson = JSON.stringify({
+      code: 200,
+      data: {
+        title: '启停数据库',
+        content: {
+          type: 'doc',
+          content: [
+            {
+              type: 'paragraph',
+              content: [
+                { type: 'text', text: '使用 ', marks: [] },
+                { type: 'text', text: 'vb_ctl', marks: [{ type: 'bold' }] },
+                { type: 'text', text: ' 控制 ', marks: [] },
+                { type: 'text', text: 'exbase_confdb', marks: [{ type: 'code' }] },
+              ],
+            },
+            {
+              type: 'codeBlock',
+              attrs: { language: 'bash' },
+              content: [{ type: 'text', text: 'vb_ctl status -D $PGDATA' }],
+            },
+            {
+              type: 'bulletList',
+              content: [
+                {
+                  type: 'listItem',
+                  content: [
+                    { type: 'paragraph', content: [{ type: 'text', text: '主节点' }] },
+                    {
+                      type: 'bulletList',
+                      content: [
+                        {
+                          type: 'listItem',
+                          content: [{ type: 'paragraph', content: [{ type: 'text', text: '备节点' }] }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              type: 'table',
+              content: [
+                {
+                  type: 'tableRow',
+                  content: [
+                    { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: '参数' }] }] },
+                    { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: '说明' }] }] },
+                  ],
+                },
+                {
+                  type: 'tableRow',
+                  content: [
+                    { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: '-m fast' }] }] },
+                    { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: '快速停止' }] }] },
+                  ],
+                },
+              ],
+            },
+            {
+              type: 'paragraph',
+              content: [
+                {
+                  type: 'linkcard',
+                  attrs: { title: '高可用服务', href: '/zh_CN/VastbaseG100/V2.2.15/1/869ecd9545dc4d62b6246104a062dab4' },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+
+    const rendered = renderVastdataDocJson(sampleDocJson);
+    assert.match(rendered, /^# 启停数据库/m);
+    assert.match(rendered, /\*\*vb_ctl\*\*/);
+    assert.match(rendered, /`exbase_confdb`/);
+    assert.match(rendered, /```bash\nvb_ctl status -D \$PGDATA\n```/);
+    assert.match(rendered, /- 主节点\n {2}- 备节点/);
+    assert.match(rendered, /\| 参数 \| 说明 \|/);
+    assert.match(rendered, /\| -m fast \| 快速停止 \|/);
+    assert.match(
+      rendered,
+      /\[高可用服务\]\(https:\/\/docs\.vastdata\.com\.cn\/zh_CN\/VastbaseG100\/V2\.2\.15\/1\/869ecd9545dc4d62b6246104a062dab4\)/,
+    );
+
+    const deps = {
+      dnsLookup: publicDns(),
+      fetchImpl: async (url) => {
+        if (url.includes('/search/searchPage') && url.includes('productCode=VastbaseG100')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              data: {
+                list: [
+                  {
+                    uid: 'e1b847876be44a0e91b845127399c43d',
+                    productCode: 'VastbaseG100',
+                    version: 'V2.2.15',
+                    docType: '1',
+                    langType: 'zh_CN',
+                    currentPath: '快速入门 > 启停数据库',
+                    description: '<font color="#FF8B1E">vb_ctl</font>',
+                    content: 'vb_ctl start / stop / status',
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/getDocContent/zh_CN/VastbaseG100/V2.2.15/1/e1b847876be44a0e91b845127399c43d')) {
+          return new Response(sampleDocJson, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('/getDocContent/zh_CN/VastbaseG100/V2.2.15/1/5e69c6c52baf495fa711a525d1336bd6')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              data: {
+                title: '关于Vastbase G100',
+                content: {
+                  type: 'doc',
+                  content: [
+                    { type: 'paragraph', content: [{ type: 'text', text: 'Vastbase G100 基于 openGauss 内核。' }] },
+                  ],
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/search/searchPage') && url.includes('productCode=exBase')) {
+          return new Response(
+            JSON.stringify({
+              code: 200,
+              data: {
+                list: [
+                  {
+                    uid: 'd65a1a6e9b9b44b7b5426685546cb6e4',
+                    productCode: 'exBase',
+                    version: 'V4.12',
+                    docType: '1',
+                    langType: 'zh_CN',
+                    currentPath: '常见问题 > 添加数据源提示SSL认证问题',
+                    description: 'SSL认证问题',
+                    content: 'JDK8中默认禁用了TLS1.1和TLS1协议',
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    };
+
+    // 1. Search VastbaseG100 -> getDocContent
+    const g100Out = await lookupOfficialDocs(
+      { engine: 'vastbase', query: 'vb_ctl', book: 'vastbaseg100' },
+      config,
+      undefined,
+      deps,
+    );
+    assert.match(g100Out, /文档: VastbaseG100 V2\.2\.15/);
+    assert.match(g100Out, /https:\/\/docs\.vastdata\.com\.cn\/zh_CN\/VastbaseG100\/V2\.2\.15\/1\/e1b847876be44a0e91b845127399c43d/);
+    assert.match(g100Out, /vb_ctl status -D \$PGDATA/);
+
+    // 2. Human SPA directUrl rewrite -> getDocContent API
+    const directOut = await lookupOfficialDocs(
+      {
+        engine: 'vastbase',
+        query: 'openGauss',
+        directUrl: 'https://docs.vastdata.com.cn/zh_CN/VastbaseG100/V2.2.15/1/5e69c6c52baf495fa711a525d1336bd6',
+      },
+      config,
+      undefined,
+      deps,
+    );
+    assert.match(directOut, /基于 openGauss 内核/);
+    assert.match(directOut, /来源: https:\/\/docs\.vastdata\.com\.cn\/zh_CN\/VastbaseG100\/V2\.2\.15\/1\/5e69c6c52baf495fa711a525d1336bd6/);
+
+    // 3. Product root directUrl -> searchPage with snippet fallback when getDocContent returns 404
+    const exbaseOut = await lookupOfficialDocs(
+      {
+        engine: 'vastbase',
+        query: 'SSL认证',
+        directUrl: 'https://docs.vastdata.com.cn/zh_CN/exBase/V4.12/1',
+      },
+      config,
+      undefined,
+      deps,
+    );
+    assert.match(exbaseOut, /文档: exBase V4\.12/);
+    assert.match(exbaseOut, /JDK8中默认禁用了TLS1\.1和TLS1协议/);
+    assert.match(exbaseOut, /\(snippet\)/);
+
+    // 4. CJK section slicing
+    const longCjk =
+      '## 简介\n' +
+      '常规介绍内容。'.repeat(200) +
+      '\n## 常见故障\n磁盘满清理后配置库无法启动，请按官方文档恢复。';
+    const slicedCjk = sliceMarkdownByQuery(longCjk, '磁盘满清理', 300);
+    assert.match(slicedCjk, /磁盘满清理后配置库无法启动/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('apply registers compliant db_official_doc_lookup tool contract', async () => {
   assert.equal(pluginName, 'db-advisor');
   assert.deepEqual([...pluginInject], ['tools']);
@@ -706,7 +945,7 @@ test('apply registers compliant db_official_doc_lookup tool contract', async () 
   assert.ok(MAX_OUTPUT_CHARS >= 4000 && MAX_OUTPUT_CHARS <= 6000);
 });
 
-test('all 11 skills exist flat with valid frontmatter, safety tags, and degradation notice', async () => {
+test('all 12 skills exist flat with valid frontmatter, safety tags, and degradation notice', async () => {
   const skillsDir = path.join(ROOT, 'skills');
   const entries = await fs.readdir(skillsDir, { withFileTypes: true });
   const dirNames = entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();

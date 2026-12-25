@@ -1,12 +1,15 @@
 import {
+  DOC_BOOKS,
   ORACLE_BOOKS,
   SUPPORTED_ENGINES,
   resolveConfig,
   type Config,
   type DbEngine,
+  type DocBook,
   type IpFamily,
   type OracleBook,
   type PartialConfig,
+  type VastbaseBook,
 } from './config.js';
 import type { DshContext, DshToolRunContext } from './dsh-ambient.d.ts';
 import { lookupOfficialDocs, type LookupParams } from './fetcher.js';
@@ -14,8 +17,17 @@ import { lookupOfficialDocs, type LookupParams } from './fetcher.js';
 export const name = 'db-advisor';
 export const inject = ['tools'] as const;
 
-export type { Config, PartialConfig, DbEngine, IpFamily, OracleBook, LookupParams };
-export { resolveConfig, lookupOfficialDocs };
+export type {
+  Config,
+  PartialConfig,
+  DbEngine,
+  IpFamily,
+  OracleBook,
+  VastbaseBook,
+  DocBook,
+  LookupParams,
+};
+export { resolveConfig, lookupOfficialDocs, ORACLE_BOOKS, DOC_BOOKS };
 
 function parseLookupArgs(rawArgs: unknown): LookupParams {
   if (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
@@ -44,14 +56,14 @@ function parseLookupArgs(rawArgs: unknown): LookupParams {
     if (v.length > 0) version = v;
   }
 
-  let book: OracleBook | undefined;
+  let book: DocBook | undefined;
   if (args.book !== undefined) {
-    if (typeof args.book !== 'string' || !ORACLE_BOOKS.includes(args.book as OracleBook)) {
+    if (typeof args.book !== 'string' || !DOC_BOOKS.includes(args.book as DocBook)) {
       throw new Error(
-        `db_official_doc_lookup: "book" must be one of ${ORACLE_BOOKS.join(' | ')}`,
+        `db_official_doc_lookup: "book" must be one of ${DOC_BOOKS.join(' | ')}`,
       );
     }
-    book = args.book as OracleBook;
+    book = args.book as DocBook;
   }
 
   let directUrl: string | undefined;
@@ -78,33 +90,34 @@ export async function apply(ctx: DshContext, rawConfig: PartialConfig = {}): Pro
   const dispose = ctx.tools.register({
     name: 'db_official_doc_lookup',
     description:
-      '仅在可信数据库官方文档站点（Oracle/MySQL/MariaDB/PostgreSQL 白名单域名）检索或直连抓取具体错误码、参数与维护手册原文。',
+      '仅在可信数据库官方文档站点（Oracle/MySQL/MariaDB/PostgreSQL/Vastbase G100/exBase 白名单域名）检索或直连抓取具体错误码、参数与维护手册原文。',
     parameters: {
       type: 'object',
       properties: {
         engine: {
           type: 'string',
           enum: [...SUPPORTED_ENGINES],
-          description: '数据库引擎：oracle | mysql | mariadb | postgres',
+          description: '数据库引擎：oracle | mysql | mariadb | postgres | vastbase',
         },
         query: {
           type: 'string',
           description:
-            '必须为英文官方术语或标准错误码（如 ORA-08104、skip-grant-tables、AccessExclusiveLock）',
+            'Oracle/MySQL/MariaDB/PostgreSQL 请传英文官方术语或标准错误码（如 ORA-08104、skip-grant-tables、AccessExclusiveLock）；Vastbase G100 / exBase 可传中文或英文官方术语、命令或报错词（如 vb_ctl、HAS、WDR、exBase、SSL认证）',
         },
         version: {
           type: 'string',
-          description: '可选版本号，默认 oracle=19 / mysql=8.0 / mariadb=11.4 / postgres=16',
+          description:
+            '可选版本号，默认 oracle=19 / mysql=8.0 / mariadb=11.4 / postgres=16 / vastbase=V2.2.15（exBase 默认 V4.12）',
         },
         book: {
           type: 'string',
-          enum: [...ORACLE_BOOKS],
+          enum: [...DOC_BOOKS],
           description:
-            '可选，Oracle 手册代号：errmg | sqlrf | arpls | sutil | refrn | cwadd | racad | ostmg',
+            '可选，Oracle 手册代号（errmg | sqlrf | arpls | sutil | refrn | cwadd | racad | ostmg）或 Vastdata 产品代号（vastbaseg100 | exbase）',
         },
         directUrl: {
           type: 'string',
-          description: '可选，已知白名单权威文档 URL 时跳过检索直接抓取正文',
+          description: '可选，已知白名单权威文档 URL 时跳过检索直接抓取正文（支持 docs.vastdata.com.cn 页面 URL 自动转为官方内容 API）',
         },
       },
       required: ['engine', 'query'],

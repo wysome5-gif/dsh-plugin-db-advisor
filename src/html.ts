@@ -101,6 +101,7 @@ const CONTAINER_SELECTORS: Readonly<Record<DbEngine, readonly string[]>> = {
   oracle: ['article', '#content', '.body', 'main', 'body'],
   mysql: ['#docs-body', '.section', '.chapter', 'main', 'body'],
   mariadb: ['article', 'main', '.content', 'body'],
+  vastbase: ['article', 'main', '.content', 'body'],
 };
 
 const BLOCK_TAGS = new Set([
@@ -681,4 +682,232 @@ export function extractHtmlLinks(html: string): ExtractedLink[] {
   };
   walk(doc);
   return links;
+}
+
+interface VastdataMark {
+  type?: string;
+  attrs?: Record<string, unknown>;
+}
+
+interface VastdataNode {
+  type?: string;
+  text?: string;
+  attrs?: Record<string, unknown>;
+  marks?: VastdataMark[];
+  content?: VastdataNode[];
+}
+
+function resolveVastdataHref(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed;
+  if (trimmed.startsWith('/')) return `https://docs.vastdata.com.cn${trimmed}`;
+  return trimmed;
+}
+
+function applyVastdataMarks(text: string, marks: readonly VastdataMark[] | undefined): string {
+  if (!text || !marks || marks.length === 0) return text;
+  let result = text;
+  for (const mark of marks) {
+    switch (mark.type) {
+      case 'code':
+        result = result.includes('`') ? `\`\` ${result} \`\`` : `\`${result}\``;
+        break;
+      case 'bold':
+      case 'strong':
+        if (result.trim()) result = `**${result.trim()}**`;
+        break;
+      case 'italic':
+      case 'em':
+        if (result.trim()) result = `*${result.trim()}*`;
+        break;
+      case 'link': {
+        const href = resolveVastdataHref(mark.attrs?.href);
+        if (href && result.trim()) {
+          result = `[${result.trim()}](${href})`;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return result;
+}
+
+function renderVastdataRawText(node: VastdataNode): string {
+  if (node.type === 'text') return typeof node.text === 'string' ? node.text : '';
+  if (node.type === 'hardBreak') return '\n';
+  if (!Array.isArray(node.content)) return '';
+  return node.content.map(renderVastdataRawText).join('');
+}
+
+function renderVastdataInline(nodes: readonly VastdataNode[] | undefined): string {
+  if (!Array.isArray(nodes)) return '';
+  return nodes.map((child) => renderVastdataNode(child, 0, true)).join('');
+}
+
+function renderVastdataTable(node: VastdataNode): string {
+  const rows: VastdataNode[] = [];
+  if (Array.isArray(node.content)) {
+    for (const child of node.content) {
+      if (child.type === 'tableRow') rows.push(child);
+    }
+  }
+  if (rows.length === 0) return '';
+
+  const matrix: string[][] = [];
+  let maxCols = 0;
+  for (const row of rows) {
+    const cells: string[] = [];
+    for (const cell of row.content ?? []) {
+      if (cell.type !== 'tableHeader' && cell.type !== 'tableCell') continue;
+      const cellText = (cell.content ?? [])
+        .map((c) => renderVastdataNode(c, 0, false).trim())
+        .filter(Boolean)
+        .join('<br>')
+        .replace(/\r?\n+/g, '<br>')
+        .replace(/\s+/g, ' ')
+        .replace(/\|/g, '\\|')
+        .trim();
+      cells.push(cellText);
+    }
+    if (cells.length > 0) {
+      if (cells.length > maxCols) maxCols = cells.length;
+      matrix.push(cells);
+    }
+  }
+  if (matrix.length === 0 || maxCols === 0) return '';
+
+  const normalizeRow = (cells: string[]): string => {
+    const padded = [...cells];
+    while (padded.length < maxCols) padded.push('');
+    return `| ${padded.join(' | ')} |`;
+  };
+
+  const lines = [
+    normalizeRow(matrix[0]!),
+    `| ${Array<string>(maxCols).fill('---').join(' | ')} |`,
+  ];
+  for (let r = 1; r < matrix.length; r += 1) {
+    lines.push(normalizeRow(matrix[r]!));
+  }
+  return `\n\n${lines.join('\n')}\n\n`;
+}
+
+function renderVastdataList(node: VastdataNode, ordered: boolean, depth: number): string {
+  const indent = '  '.repeat(depth);
+  const items: string[] = [];
+  let idx = 1;
+  for (const child of node.content ?? []) {
+    if (child.type !== 'listItem') continue;
+    const prefix = ordered ? `${idx}. ` : '- ';
+    idx += 1;
+
+    const textParts: string[] = [];
+    const subParts: string[] = [];
+    for (const liChild of child.content ?? []) {
+      if (liChild.type === 'bulletList' || liChild.type === 'orderedList') {
+        subParts.push(
+          renderVastdataList(liChild, liChild.type === 'orderedList', depth + 1).replace(/^\n+|\n+$/g, ''),
+        );
+      } else {
+        const rendered = renderVastdataNode(liChild, depth + 1, false).trim();
+        if (rendered) textParts.push(rendered);
+      }
+    }
+
+    let line = `${indent}${prefix}${textParts.join('\n').trim()}`;
+    if (subParts.length > 0) {
+      line += `\n${subParts.join('\n')}`;
+    }
+    items.push(line);
+  }
+  if (items.length === 0) return '';
+  return depth === 0 ? `\n\n${items.join('\n')}\n\n` : `\n${items.join('\n')}`;
+}
+
+function renderVastdataNode(node: VastdataNode, listDepth: number, inInline: boolean): string {
+  if (!node || typeof node !== 'object') return '';
+  const type = node.type ?? '';
+
+  if (type === 'text') {
+    const raw = typeof node.text === 'string' ? node.text : '';
+    return applyVastdataMarks(raw, node.marks);
+  }
+  if (type === 'hardBreak') return '\n';
+  if (type === 'horizontalRule') return '\n\n---\n\n';
+  if (type === 'image' || type === 'imageBlock') {
+    const alt = typeof node.attrs?.alt === 'string' ? node.attrs.alt.trim() : '';
+    return alt ? `[${alt}]` : '';
+  }
+  if (type === 'linkcard') {
+    const title = typeof node.attrs?.title === 'string' ? node.attrs.title.trim() : '';
+    const href = resolveVastdataHref(node.attrs?.href);
+    if (!title) return '';
+    return href ? `[${title}](${href})` : title;
+  }
+  if (type === 'heading') {
+    const rawLevel = typeof node.attrs?.level === 'number' ? node.attrs.level : 2;
+    const level = Math.min(6, Math.max(1, Math.floor(rawLevel)));
+    const text = renderVastdataInline(node.content).replace(/\s+/g, ' ').trim();
+    return text ? `\n\n${'#'.repeat(level)} ${text}\n\n` : '';
+  }
+  if (type === 'codeBlock') {
+    const lang =
+      typeof node.attrs?.language === 'string'
+        ? node.attrs.language.trim()
+        : typeof node.attrs?.lang === 'string'
+          ? node.attrs.lang.trim()
+          : '';
+    const code = renderVastdataRawText(node).replace(/^\n+|\n+$/g, '');
+    const fence = code.includes('```') ? '````' : '```';
+    return `\n\n${fence}${lang}\n${code}\n${fence}\n\n`;
+  }
+  if (type === 'bulletList') return renderVastdataList(node, false, listDepth);
+  if (type === 'orderedList') return renderVastdataList(node, true, listDepth);
+  if (type === 'table') return renderVastdataTable(node);
+  if (type === 'blockquote') {
+    const inner = (node.content ?? [])
+      .map((c) => renderVastdataNode(c, listDepth, false))
+      .join('')
+      .trim();
+    if (!inner) return '';
+    const quoted = inner
+      .split('\n')
+      .map((line) => (line.trim() ? `> ${line}` : '>'))
+      .join('\n');
+    return `\n\n${quoted}\n\n`;
+  }
+  if (type === 'paragraph') {
+    const inner = renderVastdataInline(node.content).trim();
+    if (!inner) return '';
+    return inInline ? inner : `\n\n${inner}\n\n`;
+  }
+  if (Array.isArray(node.content)) {
+    return node.content.map((c) => renderVastdataNode(c, listDepth, inInline)).join('');
+  }
+  return '';
+}
+
+export function renderVastdataDocJson(jsonText: string): string {
+  let parsed: { code?: number; data?: { title?: unknown; content?: unknown } };
+  try {
+    parsed = JSON.parse(jsonText) as { code?: number; data?: { title?: unknown; content?: unknown } };
+  } catch {
+    return '';
+  }
+  const title = typeof parsed.data?.title === 'string' ? parsed.data.title.trim() : '';
+  const content = parsed.data?.content as VastdataNode | string | undefined;
+  let body = '';
+  if (content && typeof content === 'object') {
+    body = cleanupMarkdown(renderVastdataNode(content, 0, false));
+  } else if (typeof content === 'string') {
+    body = cleanupMarkdown(content);
+  }
+  if (title && !body.startsWith('#')) {
+    return cleanupMarkdown(`# ${title}\n\n${body}`);
+  }
+  return body || (title ? `# ${title}` : '');
 }

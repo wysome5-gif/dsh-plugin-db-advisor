@@ -12,10 +12,10 @@ import {
   resolveCacheDir,
   type Config,
   type DbEngine,
+  type DocBook,
   type IpFamily,
-  type OracleBook,
 } from './config.js';
-import { extractHtmlLinks, renderHtmlToMarkdown } from './html.js';
+import { extractHtmlLinks, renderHtmlToMarkdown, renderVastdataDocJson } from './html.js';
 
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_REDIRECTS = 5;
@@ -27,7 +27,7 @@ export interface LookupParams {
   engine: DbEngine;
   query: string;
   version?: string;
-  book?: OracleBook;
+  book?: DocBook;
   directUrl?: string;
 }
 
@@ -444,7 +444,7 @@ function httpsRequestOnce(
       signal,
       lookup: pinnedLookup as https.RequestOptions['lookup'],
       headers: {
-        'User-Agent': 'dsh-plugin-db-advisor/0.1.3 (+https://docs.oracle.com)',
+        'User-Agent': 'dsh-plugin-db-advisor/0.1.4 (+https://docs.oracle.com)',
         Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
         'Accept-Encoding': 'gzip, deflate, br',
       },
@@ -649,7 +649,7 @@ async function fetchOfficialText(
         redirect: 'manual',
         signal,
         headers: {
-          'User-Agent': 'dsh-plugin-db-advisor/0.1.3 (+https://docs.oracle.com)',
+          'User-Agent': 'dsh-plugin-db-advisor/0.1.4 (+https://docs.oracle.com)',
           Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
         },
       });
@@ -720,19 +720,35 @@ async function fetchOfficialText(
 }
 
 function tokenizeQuery(query: string): string[] {
-  const tokens = query
-    .toLowerCase()
-    .split(/[^a-z0-9_-]+/)
-    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
   const unique: string[] = [];
-  for (const t of tokens) {
-    if (!unique.includes(t)) unique.push(t);
-    for (const part of t.split(/[_-]+/)) {
-      if (part.length >= 2 && !STOP_WORDS.has(part) && !unique.includes(part)) {
-        unique.push(part);
+  const push = (token: string) => {
+    if (token && !STOP_WORDS.has(token) && !unique.includes(token)) {
+      unique.push(token);
+    }
+  };
+
+  // ASCII words / error codes / identifiers
+  const asciiMatches = query.toLowerCase().match(/[a-z0-9][a-z0-9_-]*/g) ?? [];
+  for (const t of asciiMatches) {
+    if (t.length >= 2) {
+      push(t);
+      for (const part of t.split(/[_-]+/)) {
+        if (part.length >= 2) push(part);
       }
     }
   }
+
+  // CJK runs and overlapping bigrams for Chinese official docs (Vastbase G100 / exBase)
+  const cjkRuns = query.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    push(run);
+    if (run.length > 2) {
+      for (let i = 0; i <= run.length - 2; i += 1) {
+        push(run.slice(i, i + 2));
+      }
+    }
+  }
+
   return unique;
 }
 
@@ -991,7 +1007,7 @@ function isCallerAbortError(error: unknown, callerSignal: AbortSignal | undefine
 
 async function fetchOracleToc(
   version: string,
-  book: OracleBook,
+  book: string,
   config: Config,
   callerSignal: AbortSignal | undefined,
   deps: FetcherDeps,
@@ -1014,7 +1030,12 @@ async function lookupOracle(
 ): Promise<string> {
   const oracleVer = normalizeOracleVersion(version);
   const errorInfo = parseOracleErrorCode(params.query);
-  const book: OracleBook = params.book ?? (errorInfo ? 'errmg' : 'sqlrf');
+  const book =
+    params.book && params.book !== 'vastbaseg100' && params.book !== 'exbase'
+      ? params.book
+      : errorInfo
+        ? 'errmg'
+        : 'sqlrf';
   const toc = await fetchOracleToc(oracleVer, book, config, callerSignal, deps);
   const links = extractLinks(toc.body, toc.url, config.allowedDomains);
 
@@ -1247,6 +1268,219 @@ async function lookupMariaDb(
   return truncateFinalOutput([`文档: mariadb ${version}`, '', blocks.join('\n\n---\n\n')].join('\n'));
 }
 
+const EXBASE_QUERY_RE =
+  /\bexbase\b|dts-nodemgr|dts-metanode|exbase_confdb|vastcortex|迁移作业|离线迁移|在线迁移|双向同步|反向迁移|数据源管理|智能改写|mapper扫描/i;
+
+export function normalizeVastbaseVersion(version: string): string {
+  const trimmed = version.trim();
+  if (!trimmed) return 'V2.2.15';
+  if (/^v\d/i.test(trimmed)) return `V${trimmed.slice(1)}`;
+  if (/^\d/.test(trimmed)) return `V${trimmed}`;
+  return trimmed;
+}
+
+export function resolveVastdataProduct(
+  params: LookupParams,
+  config: Config,
+): { productCode: 'VastbaseG100' | 'exBase'; version: string } {
+  const isExbase =
+    params.book === 'exbase' ||
+    (params.book !== 'vastbaseg100' &&
+      ((params.version !== undefined && /^v?4\./i.test(params.version.trim())) ||
+        EXBASE_QUERY_RE.test(params.query)));
+
+  const productCode: 'VastbaseG100' | 'exBase' = isExbase ? 'exBase' : 'VastbaseG100';
+  const defaultVer = isExbase ? config.defaultExbaseVersion : config.defaultVastbaseVersion;
+  const version = normalizeVastbaseVersion(params.version?.trim() || defaultVer);
+  return { productCode, version };
+}
+
+function stripInlineHtmlTags(input: string): string {
+  return input
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&')
+    .trim();
+}
+
+interface VastdataSearchItem {
+  uid?: string;
+  productCode?: string;
+  version?: string;
+  docType?: string;
+  langType?: string;
+  currentPath?: string;
+  description?: string;
+  content?: string;
+}
+
+interface VastdataSearchResponse {
+  code?: number;
+  data?: {
+    list?: VastdataSearchItem[];
+  };
+}
+
+function parseVastdataDirectUrl(rawUrl: string):
+  | {
+      kind: 'page';
+      lang: string;
+      productCode: string;
+      version: string;
+      docType: string;
+      uid: string;
+      canonicalUrl: string;
+      apiUrl: string;
+    }
+  | {
+      kind: 'root';
+      lang: string;
+      productCode: string;
+      version: string;
+      docType: string;
+      canonicalUrl: string;
+    }
+  | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  if (parsed.hostname.toLowerCase() !== 'docs.vastdata.com.cn') return undefined;
+  const parts = parsed.pathname.split('/').filter(Boolean);
+  if (parts.length === 5 && /^[a-z]{2}_[A-Z]{2}$/.test(parts[0]!) && /^[a-f0-9-]{8,}$/i.test(parts[4]!)) {
+    const [lang, productCode, version, docType, uid] = parts as [string, string, string, string, string];
+    return {
+      kind: 'page',
+      lang,
+      productCode,
+      version,
+      docType,
+      uid,
+      canonicalUrl: `https://docs.vastdata.com.cn/${lang}/${productCode}/${version}/${docType}/${uid}`,
+      apiUrl: `https://docs.vastdata.com.cn/api-docCenter/homePage/getDocContent/${lang}/${productCode}/${version}/${docType}/${uid}`,
+    };
+  }
+  if (parts.length === 4 && /^[a-z]{2}_[A-Z]{2}$/.test(parts[0]!)) {
+    const [lang, productCode, version, docType] = parts as [string, string, string, string];
+    return {
+      kind: 'root',
+      lang,
+      productCode,
+      version,
+      docType,
+      canonicalUrl: `https://docs.vastdata.com.cn/${lang}/${productCode}/${version}/${docType}`,
+    };
+  }
+  return undefined;
+}
+
+async function lookupVastbase(
+  params: LookupParams,
+  config: Config,
+  callerSignal: AbortSignal | undefined,
+  deps: FetcherDeps,
+  overrideProduct?: { productCode: string; version: string; lang?: string; docType?: string },
+): Promise<string> {
+  const resolved = overrideProduct ?? resolveVastdataProduct(params, config);
+  const lang = overrideProduct?.lang ?? 'zh_CN';
+  const defaultDocType = overrideProduct?.docType ?? '1';
+  const productCode = resolved.productCode;
+  const version = normalizeVastbaseVersion(resolved.version);
+
+  const searchUrl =
+    `https://docs.vastdata.com.cn/api-docCenter/search/searchPage` +
+    `?keywords=${encodeURIComponent(params.query)}` +
+    `&pageNum=1&pageSize=5` +
+    `&langType=${encodeURIComponent(lang)}` +
+    `&productCode=${encodeURIComponent(productCode)}` +
+    `&version=${encodeURIComponent(version)}`;
+
+  const searchRes = await fetchOfficialText(searchUrl, 'page', config, callerSignal, deps);
+  let items: VastdataSearchItem[] = [];
+  try {
+    const json = JSON.parse(searchRes.body) as VastdataSearchResponse;
+    items = Array.isArray(json.data?.list) ? json.data.list : [];
+  } catch {
+    return formatFallback(params, `Vastdata 官方搜索接口返回非 JSON 内容`, searchUrl);
+  }
+
+  if (items.length === 0) {
+    return formatFallback(
+      params,
+      `${productCode} ${version} 官方文档搜索未命中 "${params.query}"`,
+      `https://docs.vastdata.com.cn/${lang}/${productCode}/${version}/${defaultDocType}`,
+    );
+  }
+
+  const top = items.slice(0, 2);
+  const perDocBudget = top.length === 2 ? Math.floor(MAX_SECTION_CHARS / 2) : MAX_SECTION_CHARS;
+  const blocks: string[] = [];
+
+  for (const item of top) {
+    const itemLang = item.langType || lang;
+    const itemProd = item.productCode || productCode;
+    const itemVer = item.version || version;
+    const itemDocType = item.docType || defaultDocType;
+    const itemUid = item.uid || '';
+    const title = stripInlineHtmlTags(item.currentPath || item.description || itemUid || productCode);
+    const canonicalUrl = itemUid
+      ? `https://docs.vastdata.com.cn/${itemLang}/${itemProd}/${itemVer}/${itemDocType}/${itemUid}`
+      : `https://docs.vastdata.com.cn/${itemLang}/${itemProd}/${itemVer}/${itemDocType}`;
+
+    if (itemUid) {
+      const apiUrl =
+        `https://docs.vastdata.com.cn/api-docCenter/homePage/getDocContent/` +
+        `${encodeURIComponent(itemLang)}/${encodeURIComponent(itemProd)}/` +
+        `${encodeURIComponent(itemVer)}/${encodeURIComponent(itemDocType)}/${encodeURIComponent(itemUid)}`;
+      try {
+        const page = await fetchOfficialText(apiUrl, 'page', config, callerSignal, deps);
+        const md = renderVastdataDocJson(page.body);
+        if (md) {
+          const slice = sliceMarkdownByQuery(md, params.query, perDocBudget);
+          blocks.push(
+            [
+              `### ${title}`,
+              `来源: ${canonicalUrl}${page.fromCache ? ' (cache)' : ''}`,
+              '',
+              slice,
+            ].join('\n'),
+          );
+          continue;
+        }
+      } catch (err) {
+        if (isCallerAbortError(err, callerSignal)) throw err;
+      }
+    }
+
+    // Fallback to search snippet if getDocContent failed or returned empty
+    const snippet = cleanWhitespace(stripInlineHtmlTags(item.content || item.description || ''));
+    if (snippet) {
+      blocks.push(
+        [
+          `### ${title}`,
+          `来源: ${canonicalUrl} (snippet)`,
+          '',
+          sliceMarkdownByQuery(snippet, params.query, perDocBudget),
+        ].join('\n'),
+      );
+    }
+  }
+
+  if (blocks.length === 0) {
+    return formatFallback(
+      params,
+      `${productCode} ${version} 候选页面正文提取失败`,
+      `https://docs.vastdata.com.cn/${lang}/${productCode}/${version}/${defaultDocType}`,
+    );
+  }
+
+  return truncateFinalOutput([`文档: ${productCode} ${version}`, '', blocks.join('\n\n---\n\n')].join('\n'));
+}
+
 export async function lookupOfficialDocs(
   params: LookupParams,
   config: Config,
@@ -1258,6 +1492,8 @@ export async function lookupOfficialDocs(
     mysql: config.defaultMysqlVersion,
     mariadb: config.defaultMariadbVersion,
     postgres: config.defaultPostgresVersion,
+    vastbase:
+      params.book === 'exbase' ? config.defaultExbaseVersion : config.defaultVastbaseVersion,
   };
   const version = (params.version?.trim() || defaultVersions[params.engine]).trim();
   const normalizedParams: LookupParams = { ...params, version };
@@ -1265,6 +1501,36 @@ export async function lookupOfficialDocs(
   try {
     if (normalizedParams.directUrl) {
       const validated = validateOfficialUrl(normalizedParams.directUrl, config.allowedDomains);
+      const vastdataDirect = parseVastdataDirectUrl(validated.href);
+      if (vastdataDirect) {
+        if (vastdataDirect.kind === 'root') {
+          return await lookupVastbase(normalizedParams, config, callerSignal, deps, {
+            productCode: vastdataDirect.productCode,
+            version: vastdataDirect.version,
+            lang: vastdataDirect.lang,
+            docType: vastdataDirect.docType,
+          });
+        }
+        const page = await fetchOfficialText(vastdataDirect.apiUrl, 'page', config, callerSignal, deps);
+        const md = renderVastdataDocJson(page.body);
+        if (!md) {
+          return formatFallback(
+            normalizedParams,
+            'Vastdata 官方页面正文解析为空',
+            vastdataDirect.canonicalUrl,
+          );
+        }
+        const body = sliceMarkdownByQuery(md, normalizedParams.query);
+        return truncateFinalOutput(
+          [
+            `来源: ${vastdataDirect.canonicalUrl}${page.fromCache ? ' (cache)' : ''}`,
+            `引擎: vastbase (${vastdataDirect.productCode} ${vastdataDirect.version})`,
+            '',
+            body,
+          ].join('\n'),
+        );
+      }
+
       const page = await fetchOfficialText(validated.href, 'page', config, callerSignal, deps);
       const md = formatContentToMarkdown(page, normalizedParams.engine);
       const errorInfo =
@@ -1291,6 +1557,8 @@ export async function lookupOfficialDocs(
         return await lookupMysql(normalizedParams, version, config, callerSignal, deps);
       case 'mariadb':
         return await lookupMariaDb(normalizedParams, version, config, callerSignal, deps);
+      case 'vastbase':
+        return await lookupVastbase(params, config, callerSignal, deps);
     }
   } catch (err) {
     if (isCallerAbortError(err, callerSignal)) {

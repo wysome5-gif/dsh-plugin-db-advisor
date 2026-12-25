@@ -7,6 +7,8 @@
         defaultMysqlVersion: "8.0"
         defaultMariadbVersion: "11.4"
         defaultPostgresVersion: "16"
+        defaultVastbaseVersion: "V2.2.15"
+        defaultExbaseVersion: "V4.12"
         timeoutMs: 12000
         cacheDir: "~/.cache/dsh-plugin-db-advisor"
         indexTtlHours: 168
@@ -18,6 +20,7 @@
           - dev.mysql.com
           - mariadb.com
           - www.postgresql.org
+          - docs.vastdata.com.cn
 
     # 2. 隔离的官方 skill-filesystem 实例，自动扫描本包 skills/ 目录
     - id: db-advisor-skills

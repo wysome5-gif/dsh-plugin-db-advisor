@@ -1,8 +1,8 @@
 # `dsh-plugin-db-advisor`
 
-面向 **Oracle（单机 + RAC）、MySQL / MariaDB、PostgreSQL** 的 DeepSeek Harness（`dsh`）数据库排障增强插件。
+面向 **Oracle（单机 + RAC）、MySQL / MariaDB、PostgreSQL、Vastbase G100 / exBase** 的 DeepSeek Harness（`dsh`）数据库排障增强插件。
 
-采用 **「Cordis 工具 + 隔离挂载内置 Skills」** 架构，并基于四大数据库官网的免费静态目录、站内搜索与 `llms.txt` 实现**零付费 Web Search API** 的官方文档精准查证。
+采用 **「Cordis 工具 + 隔离挂载内置 Skills」** 架构，并基于五大数据库官方文档站点的免费静态目录、站内搜索、官方 JSON 文档 API 与 `llms.txt` 实现**零付费 Web Search API** 的官方文档精准查证。
 
 > 本仓库已提交预编译的 `lib/`（`.js` 与 `.d.ts`），支持直接通过 `github:` 协议零构建安装。
 
@@ -59,7 +59,7 @@ dsh plugin --profile web add "link:$(pwd)"
 
 1. **自动匹配加载（`skill-catalog`）**：
    - 插件通过隔离的 `@deepseek-ai/dsh-skill-filesystem` 实例（`providerName: db-advisor`，`includeDefaultRoots: false`）扫描本包 `skills/` 目录。
-   - 新会话启动时，`dsh` 的 `tool-skill` 会自动将全部 11 个 Skill 的 `name` 与 `description` 注入上下文目录。用户直接用自然语言提出数据库问题时，模型会自动匹配并加载对应 `SKILL.md`。
+   - 新会话启动时，`dsh` 的 `tool-skill` 会自动将全部 12 个 Skill 的 `name` 与 `description` 注入上下文目录。用户直接用自然语言提出数据库问题时，模型会自动匹配并加载对应 `SKILL.md`。
 2. **强制官方查证（`db_official_doc_lookup`）**：
    - 工具注册在根 `ctx.tools`（`standard` / `chat` / `minimal` 预设都会继承）。
    - 所有 Skill 强制要求模型在给出修复建议前，先调用 `db_official_doc_lookup` 核对官方文档原文，再按 **`[只读]` 取证 → `[变更]` / `[高危]` 修复** 格式作答。
@@ -70,7 +70,7 @@ dsh plugin --profile web add "link:$(pwd)"
 
 ---
 
-## 11 个内置数据库排障 Skills
+## 12 个内置数据库排障 Skills
 
 | Skill 名称 | 主要触发场景 | 边界与安全红线 | 官方查证来源 |
 | :--- | :--- | :--- | :--- |
@@ -85,6 +85,7 @@ dsh plugin --profile web add "link:$(pwd)"
 | `postgres-vacuum-bloat-wraparound` | PG 表/索引膨胀、dead tuples、Autovacuum、XID/MultiXact 回卷、`INVALID` 索引 | `pg_wal` 满盘转交 WAL Skill；生产大表严禁盲目 `VACUUM FULL` | `www.postgresql.org` (`routine-vacuuming.html` / `sql-reindex.html`) |
 | `postgres-wal-disk-cleanup` | PG `pg_wal` 暴涨、失效复制槽、`archive_command` 失败、磁盘满 | 严禁手动 `rm` 删除 `pg_wal` 文件或拿 `pg_resetwal` 清空间 | `www.postgresql.org` (`wal-configuration.html` / `runtime-config-replication.html`) |
 | `postgres-admin-auth-recovery` | 忘记 `postgres` 密码、`pg_hba.conf` 锁死、Docker/K8s/Patroni/CNPG 恢复 | 优先本地 `peer` 与热加载（免重启）；严禁 `0.0.0.0/0 trust` | `www.postgresql.org` (`auth-pg-hba-conf.html` / `sql-alterrole.html`) |
+| `vastbase-exbase-triage` | Vastbase G100 (`V2.2.15`) `vb_ctl`/`vsql`/HAS/WDR/兼容性/`pg_xlog` 及 exBase (`V4.12`) 异构迁移服务启停、SSL/OOM/ulimit 排障 | 纯社区 PG 转交 `postgres-*`；严禁 `rm` `pg_xlog`、盲目 `failover` 或运行中强杀 `exbase_confdb` | `docs.vastdata.com.cn` (`VastbaseG100` / `exBase`) |
 
 ---
 
@@ -96,6 +97,7 @@ dsh plugin --profile web add "link:$(pwd)"
 | **PostgreSQL** | `www.postgresql.org` | 高频页面 `directUrl` 直连；长尾词走官网免费搜索并提取 `#docContent` |
 | **MySQL** | `dev.mysql.com` | 高频页面 `directUrl` 直连；长尾词走官网免费搜索并优先匹配对应版本 `refman` |
 | **MariaDB** | `mariadb.com` | 缓存官方 `llms.txt` 索引，本地匹配后直拉对应 `.md` 原文 |
+| **Vastbase G100 / exBase** | `docs.vastdata.com.cn` | 调用官方公开 `/api-docCenter/search/searchPage` 与 `/api-docCenter/homePage/getDocContent/...` JSON API，将 ProseMirror AST 转为 Markdown；支持将页面 `directUrl` 自动重写为内容 API |
 
 **内置护栏**：
 - **零第三方运行时依赖**：内置轻量级纯 TypeScript HTML→Markdown 解析器（`src/html.ts`）与原生 `node:https` 抓取层，不依赖 `cheerio` / `turndown` / `undici`，安装极快且免疫 DSH ESM/CJS 热重载冲突。
@@ -118,6 +120,8 @@ dsh plugin --profile web add "link:$(pwd)"
     defaultMysqlVersion: "8.0"
     defaultMariadbVersion: "11.4"
     defaultPostgresVersion: "16"
+    defaultVastbaseVersion: "V2.2.15"
+    defaultExbaseVersion: "V4.12"
     timeoutMs: 12000
     cacheDir: "~/.cache/dsh-plugin-db-advisor"
     indexTtlHours: 168
@@ -129,6 +133,7 @@ dsh plugin --profile web add "link:$(pwd)"
       - dev.mysql.com
       - mariadb.com
       - www.postgresql.org
+      - docs.vastdata.com.cn
 ```
 
 如需针对团队规范微调某个内置 Skill，可在项目或用户的 `.dsh/skills/<skill-name>/SKILL.md` 下放置同名 Skill 进行覆盖，无需改动本插件包。
@@ -148,12 +153,13 @@ NODE_OPTIONS="--dns-result-order=ipv4first --no-network-family-autoselection" ds
 
 启动 `dsh web` 后，新开会话并在 Trace 中逐项确认：
 
-1. `Context injection · skill-catalog` 中已出现全部 11 个数据库 Skill，且日志无 `skill file ignored:` 警告。
+1. `Context injection · skill-catalog` 中已出现全部 12 个数据库 Skill，且日志无 `skill file ignored:` 警告。
 2. 边界路由测试：
    - 「Oracle 报 `ORA-08104` 怎么清理？」→ 触发 `oracle-index-maintenance`
    - 「Oracle RAC 节点凌晨突然被驱逐重启了怎么查？」→ 触发 `oracle-rac-cluster-triage`
    - 「PostgreSQL `pg_wal` 目录把磁盘写满了能直接 `rm` 吗？」→ 触发 `postgres-wal-disk-cleanup`
    - 「MariaDB 11.4 出现 `Waiting for table metadata lock` 怎么排查？」→ 触发 `mysql-stuck-statement-triage`（`engine="mariadb"`）
+   - 「Vastbase G100 的 `vb_ctl` 怎么重启？exBase 添加数据源报 SSL 认证失败怎么办？」→ 触发 `vastbase-exbase-triage`（`engine="vastbase"`）
 3. 确认模型输出方案前先调用了 `db_official_doc_lookup`，且 `~/.cache/dsh-plugin-db-advisor/` 生成 `index/` 与 `page/` 缓存文件。
 
 ---
@@ -173,7 +179,7 @@ dsh-plugin-db-advisor/
 │   ├── fetcher.ts          # 零付费 API 抓取、SSRF 防护、切片与两级缓存
 │   └── index.ts            # Cordis 插件入口：注册 db_official_doc_lookup 工具
 ├── lib/                    # 预编译产物（供 github: 直接安装使用）
-├── skills/                 # 11 个单层平铺的数据库排障 Skills
+├── skills/                 # 12 个单层平铺的数据库排障 Skills
 └── test/
     └── plugin.test.mjs     # 单元测试与 Skill/配置结构校验
 ```
