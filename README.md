@@ -10,7 +10,7 @@
 
 ## 快速安装（直接从 GitHub 安装）
 
-> **环境要求**：Node.js >= 22.0.0，DeepSeek Harness >= 0.1.1（已在 `0.3.0-rc.4` 验证）。
+> **环境要求**：Node.js >= 22.0.0，DeepSeek Harness >= 0.1.1（已在 **`0.4.0-rc.1`** 与 `0.3.0-rc.4` 验证，兼容 `0.3.x` / `0.4.x`）。
 
 ### 方式一：直接通过 GitHub 安装（推荐）
 
@@ -171,7 +171,11 @@ dsh-plugin-db-advisor/
 ├── package.json
 ├── cordis.patch.yml
 ├── tsconfig.json
+├── icon.svg                # 插件管理器图标（SVG，适配 0.4.0-rc.1 插件元数据规范）
 ├── LICENSE
+├── locale/
+│   ├── en.json             # 英文插件元数据（meta.title / description / detail）
+│   └── zh.json             # 中文插件元数据（meta.title / description / detail）
 ├── src/
 │   ├── dsh-ambient.d.ts    # DeepSeek Harness 运行时最小环境类型声明
 │   ├── config.ts           # 配置默认值与参数校验
@@ -199,7 +203,10 @@ pnpm test
 
 ## 兼容说明
 
-为兼容外部软链与 `github:` 安装（DeepSeek Harness `0.3.0-rc.4` 的 `@deepseek-ai/cordis` / `@deepseek-ai/schemastery` / `@deepseek-ai/dsh-tools` 内置于 `app.asar`），本插件不直接从 `@deepseek-ai/*` 导入运行时依赖，而是使用纯 TypeScript 配置校验与原生 `ToolDefinition` 注册到 `ctx.tools.register(...)`。
+- **DeepSeek Harness `0.4.0-rc.1` 契约对齐**：
+  - `package.json` 遵循 `@deepseek-ai/dsh-package-manifest`（`dsh.manifestVersion: 1`、`dsh.bundle.listedByDefault: true`、`engines.dsh: ">=0.1.1 || >=0.3.0-0 || >=0.4.0-0"`），同时导出 `./locale/*.json`、`./icon` 与 `./package.json`，在插件管理器中原生展示中英文标题、简介、详情文档（`README.md`）与图标。
+  - `db_official_doc_lookup` 实现了 `presentCall` 与 `presentResult` 卡片呈现器，在 Web/Desktop UI 中以 `fetch` 类别卡片清晰展示查证引擎、版本/手册、查询词及缓存/降级状态。
+- **零外部运行时依赖**：为兼容外部软链与 `github:` 安装（DeepSeek Harness 的 `@deepseek-ai/cordis` / `@deepseek-ai/schemastery` / `@deepseek-ai/dsh-tools` 内置于 `app.asar`），本插件不直接从 `@deepseek-ai/*` 导入运行时依赖，而是使用纯 TypeScript 配置校验与原生 `ToolDefinition` 注册到 `ctx.tools.register(...)`。
 
 ## License
 

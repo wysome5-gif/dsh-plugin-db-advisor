@@ -1,7 +1,8 @@
 {
   "name": "dsh-plugin-db-advisor",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "DeepSeek Harness 数据库排障增强插件（Oracle 单机+RAC / MySQL / MariaDB / PostgreSQL / Vastbase G100 / exBase），内置零付费 API 官方文档查证工具与 12 个隔离 Skills",
+  "icon": "./icon.svg",
   "type": "module",
   "license": "MIT",
   "homepage": "https://github.com/wysome5-gif/dsh-plugin-db-advisor#readme",
@@ -33,11 +34,15 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib",
     "skills",
+    "locale/*.json",
+    "icon.svg",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -50,15 +55,14 @@
     "clean": "rm -rf lib"
   },
   "engines": {
-    "dsh": ">=0.1.1",
+    "dsh": ">=0.1.1 || >=0.3.0-0 || >=0.4.0-0",
     "node": ">=22.0.0"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "compatibility": {
-      "dsh": ">=0.1.1"
+      "patch": "./cordis.patch.yml",
+      "listedByDefault": true
     }
   },
   "devDependencies": {

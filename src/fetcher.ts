@@ -444,7 +444,7 @@ function httpsRequestOnce(
       signal,
       lookup: pinnedLookup as https.RequestOptions['lookup'],
       headers: {
-        'User-Agent': 'dsh-plugin-db-advisor/0.1.4 (+https://docs.oracle.com)',
+        'User-Agent': 'dsh-plugin-db-advisor/0.2.0 (+https://docs.oracle.com)',
         Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
         'Accept-Encoding': 'gzip, deflate, br',
       },
@@ -649,7 +649,7 @@ async function fetchOfficialText(
         redirect: 'manual',
         signal,
         headers: {
-          'User-Agent': 'dsh-plugin-db-advisor/0.1.4 (+https://docs.oracle.com)',
+          'User-Agent': 'dsh-plugin-db-advisor/0.2.0 (+https://docs.oracle.com)',
           Accept: 'text/html,text/markdown,text/plain;q=0.9,*/*;q=0.1',
         },
       });

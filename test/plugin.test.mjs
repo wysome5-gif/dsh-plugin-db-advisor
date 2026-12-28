@@ -12,6 +12,8 @@ import {
   inject as pluginInject,
   resolveConfig,
   lookupOfficialDocs,
+  presentLookupCall,
+  presentLookupResult,
 } from '../lib/index.js';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -919,6 +921,53 @@ test('apply registers compliant db_official_doc_lookup tool contract', async () 
   assert.equal(registered.host, 'independent');
   assert.equal(registered.timeoutMs, 15000);
   assert.equal(registered.isConcurrencySafe({}), true);
+  assert.equal(typeof registered.presentCall, 'function');
+  assert.equal(typeof registered.presentResult, 'function');
+
+  // Verify 0.4.0-rc.1 pure replay-safe tool presenters
+  const callView = presentLookupCall({ engine: 'oracle', version: '19', book: 'errmg', query: 'ORA-08104' });
+  assert.deepEqual(callView, {
+    card: 'generic',
+    kind: 'fetch',
+    title: 'Official Doc Lookup · oracle 19 (errmg) · ORA-08104',
+    rawInput: 'ORA-08104',
+  });
+  const directCallView = presentLookupCall({
+    engine: 'vastbase',
+    query: 'vb_ctl',
+    directUrl: 'https://docs.vastdata.com.cn/zh_CN/VastbaseG100/V2.2.15/1/e1b847876be44a0e91b845127399c43d',
+  });
+  assert.equal(
+    directCallView?.rawInput,
+    'https://docs.vastdata.com.cn/zh_CN/VastbaseG100/V2.2.15/1/e1b847876be44a0e91b845127399c43d',
+  );
+  assert.equal(presentLookupCall(null), undefined);
+  assert.equal(presentLookupCall('invalid'), undefined);
+  assert.equal(presentLookupCall({ engine: 'sqlite', query: 'foo' }), undefined);
+  assert.equal(presentLookupCall({ engine: 'oracle', query: '   ' }), undefined);
+
+  assert.deepEqual(
+    presentLookupResult(
+      { engine: 'oracle', query: 'ORA-08104' },
+      { content: [{ type: 'text', text: '来源: https://docs.oracle.com/... (cache)' }], isError: false },
+    ),
+    { card: 'generic', title: 'Official Doc Lookup · oracle · ORA-08104 [cache]' },
+  );
+  assert.deepEqual(
+    presentLookupResult(
+      { engine: 'oracle', query: 'ORA-08104' },
+      { content: [{ type: 'text', text: '[db_official_doc_lookup] 未能实时获取匹配的官方文档原文。' }], isError: false },
+    ),
+    { card: 'generic', title: 'Official Doc Lookup · oracle · ORA-08104 [degraded]' },
+  );
+  assert.deepEqual(
+    presentLookupResult(
+      { engine: 'oracle', query: 'ORA-08104' },
+      { content: [{ type: 'text', text: 'boom' }], isError: true },
+    ),
+    { card: 'generic', title: 'Official Doc Lookup · oracle · ORA-08104 [error]' },
+  );
+  assert.equal(presentLookupResult({ engine: 'bad', query: 'x' }, { content: [], isError: false }), undefined);
   assert.equal(registered.parameters.type, 'object');
   assert.deepEqual(registered.parameters.required, ['engine', 'query']);
   assert.deepEqual(registered.output.schema, { type: 'string' });
@@ -986,14 +1035,38 @@ test('all 12 skills exist flat with valid frontmatter, safety tags, and degradat
   }
 });
 
-test('package.json exports ./package.json and cordis.patch.yml references both entries', async () => {
+test('package.json satisfies 0.4.0-rc.1 DshPackageManifest, exports, locales, icon, and cordis.patch.yml', async () => {
   const req = createRequire(import.meta.url);
   const resolvedPkgPath = req.resolve('dsh-plugin-db-advisor/package.json', { paths: [ROOT] });
   assert.equal(resolvedPkgPath, path.join(ROOT, 'package.json'));
 
   const pkg = JSON.parse(await fs.readFile(resolvedPkgPath, 'utf8'));
+  assert.equal(pkg.version, '0.2.0');
   assert.equal(pkg.exports['./package.json'], './package.json');
+  assert.equal(pkg.exports['./locale/*.json'], './locale/*.json');
+  assert.equal(pkg.exports['./icon'], './icon.svg');
+  assert.equal(pkg.icon, './icon.svg');
+  assert.equal(pkg.dsh.manifestVersion, 1);
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+  assert.equal(pkg.dsh.bundle.listedByDefault, true);
+  assert.equal(pkg.dsh.compatibility, undefined);
+  assert.match(pkg.engines.dsh, /0\.4\.0-0/);
+
+  // Resolve exported icon and locale files
+  const iconPath = req.resolve('dsh-plugin-db-advisor/icon', { paths: [ROOT] });
+  assert.equal(iconPath, path.join(ROOT, 'icon.svg'));
+  const iconStat = await fs.stat(iconPath);
+  assert.ok(iconStat.isFile() && iconStat.size > 0 && iconStat.size <= 256 * 1024);
+
+  for (const lang of ['en', 'zh']) {
+    const localePath = req.resolve(`dsh-plugin-db-advisor/locale/${lang}.json`, { paths: [ROOT] });
+    const locale = JSON.parse(await fs.readFile(localePath, 'utf8'));
+    assert.equal(typeof locale.meta?.title, 'string');
+    assert.ok(locale.meta.title.trim().length > 0);
+    assert.equal(typeof locale.meta?.description, 'string');
+    assert.ok(locale.meta.description.trim().length > 0);
+    assert.equal(locale.meta?.detail, 'README.md');
+  }
 
   const patch = await fs.readFile(path.join(ROOT, 'cordis.patch.yml'), 'utf8');
   assert.match(patch, /id:\s*db-advisor/);

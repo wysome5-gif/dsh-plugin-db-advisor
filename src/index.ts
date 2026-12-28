@@ -11,7 +11,13 @@ import {
   type PartialConfig,
   type VastbaseBook,
 } from './config.js';
-import type { DshContext, DshToolRunContext } from './dsh-ambient.d.ts';
+import type {
+  DshContext,
+  DshGenericCallView,
+  DshGenericResultView,
+  DshToolResult,
+  DshToolRunContext,
+} from './dsh-ambient.d.ts';
 import { lookupOfficialDocs, type LookupParams } from './fetcher.js';
 
 export const name = 'db-advisor';
@@ -84,6 +90,59 @@ function parseLookupArgs(rawArgs: unknown): LookupParams {
   };
 }
 
+function tryParseLookupArgs(rawArgs: unknown): LookupParams | undefined {
+  try {
+    return parseLookupArgs(rawArgs);
+  } catch {
+    return undefined;
+  }
+}
+
+function formatLookupSummary(params: LookupParams): string {
+  const scopeParts: string[] = [params.engine];
+  if (params.version) scopeParts.push(params.version);
+  if (params.book) scopeParts.push(`(${params.book})`);
+  const queryPreview =
+    params.query.length > 60 ? `${params.query.slice(0, 57)}...` : params.query;
+  return `${scopeParts.join(' ')} · ${queryPreview}`;
+}
+
+export function presentLookupCall(rawArgs: unknown): DshGenericCallView | undefined {
+  const params = tryParseLookupArgs(rawArgs);
+  if (!params) return undefined;
+  return {
+    card: 'generic',
+    kind: 'fetch',
+    title: `Official Doc Lookup · ${formatLookupSummary(params)}`,
+    rawInput: params.directUrl ?? params.query,
+  };
+}
+
+export function presentLookupResult(
+  rawArgs: unknown,
+  result: DshToolResult,
+): DshGenericResultView | undefined {
+  const params = tryParseLookupArgs(rawArgs);
+  if (!params) return undefined;
+  const text = Array.isArray(result?.content)
+    ? result.content
+        .map((block) => (block && block.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+        .join('\n')
+    : '';
+  let statusSuffix = '';
+  if (result?.isError) {
+    statusSuffix = ' [error]';
+  } else if (text.includes('未能实时获取')) {
+    statusSuffix = ' [degraded]';
+  } else if (text.includes('(cache)')) {
+    statusSuffix = ' [cache]';
+  }
+  return {
+    card: 'generic',
+    title: `Official Doc Lookup · ${formatLookupSummary(params)}${statusSuffix}`,
+  };
+}
+
 export async function apply(ctx: DshContext, rawConfig: PartialConfig = {}): Promise<void> {
   const config = resolveConfig(rawConfig);
 
@@ -129,6 +188,8 @@ export async function apply(ctx: DshContext, rawConfig: PartialConfig = {}): Pro
     host: 'independent',
     timeoutMs: config.timeoutMs * 3,
     isConcurrencySafe: () => true,
+    presentCall: presentLookupCall,
+    presentResult: presentLookupResult,
     async execute(rawArgs: unknown, exec: DshToolRunContext): Promise<string> {
       const params = parseLookupArgs(rawArgs);
       return lookupOfficialDocs(params, config, exec.signal);

@@ -1,5 +1,5 @@
 /**
- * Minimal ambient contracts matching DeepSeek Harness 0.3.0-rc.4 runtime APIs
+ * Minimal ambient contracts matching DeepSeek Harness 0.3.x / 0.4.0-rc.1 runtime APIs
  * (`@deepseek-ai/cordis` and `@deepseek-ai/dsh-tools`).
  */
 
@@ -13,6 +13,36 @@ export interface DshLogger {
 export interface DshContentBlock {
   readonly type: 'text';
   readonly text: string;
+}
+
+export type DshToolCallKind =
+  | 'read'
+  | 'edit'
+  | 'delete'
+  | 'move'
+  | 'search'
+  | 'execute'
+  | 'fetch'
+  | 'other';
+
+export interface DshGenericCallView {
+  readonly card: 'generic';
+  readonly title: string;
+  readonly kind?: DshToolCallKind;
+  readonly rawInput?: unknown;
+  readonly content?: DshContentBlock[];
+}
+
+export interface DshToolResult {
+  readonly content: DshContentBlock[];
+  readonly isError: boolean;
+  readonly meta?: unknown;
+}
+
+export interface DshGenericResultView {
+  readonly card: 'generic';
+  readonly title?: string;
+  readonly content?: DshContentBlock[];
 }
 
 export interface DshToolOutputDefinition {
@@ -36,6 +66,8 @@ export interface DshToolDefinition {
   readonly timeoutMs?: number;
   readonly host?: 'bound' | 'explicit' | 'independent';
   isConcurrencySafe?(args: unknown): boolean;
+  presentCall?(args: unknown): DshGenericCallView | undefined;
+  presentResult?(args: unknown, result: DshToolResult): DshGenericResultView | undefined;
   execute(args: unknown, exec: DshToolRunContext): Promise<unknown>;
 }
 
